@@ -50,26 +50,49 @@ internal class DuckLakeReplaySetupFormatTest {
             ATTACH 'ducklake:{TEST_DIR}/v.db' AS lake (DATA_PATH '{TEST_DIR}/data', DUCKLAKE_VERSION '1.1')
 
             statement ok
-            DETACH lake
-
-            statement error
-            ATTACH 'ducklake:{TEST_DIR}/v.db' AS lake
-            ----
-            Cannot downgrade a DuckLake catalog
+            CREATE TABLE lake.sentinel(id INTEGER, label VARCHAR)
 
             statement ok
-            ATTACH 'ducklake:{TEST_DIR}/v.db' AS lake (DUCKLAKE_VERSION '1.1')
+            INSERT INTO lake.sentinel VALUES (42, 'v11-sentinel')
+
+            statement ok
+            DETACH lake
+
+            statement ok
+            ATTACH 'ducklake:{TEST_DIR}/v.db' AS lake
 
             query I
             SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key='version'
             ----
             1.1
+
+            query IT
+            SELECT id, label FROM lake.sentinel ORDER BY id
+            ----
+            42	v11-sentinel
+
+            statement ok
+            DETACH lake
+
+            statement error
+            ATTACH 'ducklake:{TEST_DIR}/v.db' AS lake (DUCKLAKE_VERSION '1.0')
+            ----
+            Cannot downgrade a DuckLake catalog
+
+            statement ok
+            ATTACH 'ducklake:{TEST_DIR}/fresh.db' AS fresh (DATA_PATH '{TEST_DIR}/fresh-data')
+
+            query I
+            SELECT value FROM __ducklake_metadata_fresh.ducklake_metadata WHERE key='version'
+            ----
+            1.0
         """.trimIndent())
-        // Uses the plain CorpusRunner: this checks the native downgrade contract, which the Doris runner's 1.0 lane would halt on.
+        // Uses the plain CorpusRunner: this checks the native DuckDB 2.0.1.0 reopen/downgrade contract under
+        // ReplaySetupFormat.DUCKLAKE_1_0, which the Doris runner's 1.0 lane would halt on.
         val report = CorpusRunner(root, setupFormat = ReplaySetupFormat.DUCKLAKE_1_0).run(listOf(file))
         assertThat(report.skippedFiles).isEmpty()
         assertThat(report.failures).isEmpty()
-        assertThat(report.totalPassed).isEqualTo(5)
+        assertThat(report.totalPassed).isEqualTo(11)
     }
 
     @Test
