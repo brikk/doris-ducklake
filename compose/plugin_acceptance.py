@@ -2,7 +2,7 @@
 
 Copies the unmodified public driver into a private compose sandbox. Never targets
 the retained default, qualification or DuckBridge stacks. Requires local
-pinned images, two verified bundles and the released DuckDB 1.5.6 CLI.
+pinned images, two verified bundles and the released DuckDB 2.0.1 CLI.
 """
 
 import argparse
@@ -127,7 +127,7 @@ class Acceptance:
         require(all(images[k] == value for k, value in IMAGE_PINS.items()), "Pinned Doris image tag drift")
         self.result["images"] = images
         version = subprocess.check_output([str(self.duckdb), "--version"], text=True).strip()
-        require(version.startswith("v1.5.6 "), "Acceptance requires the released 1.5.6 producer, not 2.x/catalog migration")
+        require(version.startswith("v2.0.1 "), "Acceptance requires the released 2.0.1 producer")
         self.result["producer"] = {"version": version, "sha256": file_hash(self.duckdb)}
         networks = self.command(["network", "ls", "--format", "{{.ID}}"])
         occupied = []
@@ -271,7 +271,7 @@ class Acceptance:
         extensions.mkdir()
         sql = (f"SET extension_directory='{extensions}'; INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres; "
                f"ATTACH 'ducklake:postgres:dbname={self.database} host=127.0.0.1 port={port} user=ducklake password={self.password}' "
-               f"AS dl (DATA_PATH '{self.warehouse}'); CALL dl.set_option('data_inlining_row_limit','0'); "
+               f"AS dl (DATA_PATH '{self.warehouse}', DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE); CALL dl.set_option('data_inlining_row_limit','0'); "
                "CREATE TABLE dl.main.provider_probe(id BIGINT, label VARCHAR, amount DECIMAL(9,2)); "
                "INSERT INTO dl.main.provider_probe VALUES (1,'alpha',10.25),(2,NULL,-3.50),(3,'quote''d',NULL); CHECKPOINT dl; "
                "SELECT id,label,amount FROM dl.main.provider_probe ORDER BY id;")
@@ -282,6 +282,11 @@ class Acceptance:
                                 input=sql, env=env, text=True, capture_output=True, timeout=240)
         (self.root / "producer.log").write_text(result.stdout + result.stderr)
         require(result.returncode == 0, "Released DuckDB producer failed; inspect private producer log")
+        stored_version = self.command(
+            ["exec", self.pg, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "ducklake", "-d", self.database,
+             "-tA", "-c", "SELECT value FROM ducklake_metadata WHERE key = 'version' AND scope IS NULL;"]
+        ).strip()
+        require(stored_version == "1.0", f"Producer initialized unexpected DuckLake version: {stored_version!r}")
         require(any(self.warehouse.rglob("*.parquet")), "Producer did not create a native file-backed fixture")
         self.query(f"CREATE CATALOG `{self.catalog}` PROPERTIES ('type'='ducklake',"
                    f"'metadata.url'='jdbc:postgresql://{self.pg}:5432/{self.database}',"

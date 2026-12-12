@@ -15,6 +15,7 @@ import re
 import sys
 
 from plugin_preflight import require
+from smoke_lake import DUCKDB_VERSION
 
 
 SCOPE = "doris-smoke-supported-api30-v1"
@@ -309,7 +310,7 @@ def main():
             actual = [read_json(line) for line in sys.stdin.read().splitlines()]
             expected = read_json(args.expected)
             if isinstance(expected, dict):
-                require(expected.get("query") == args.case and expected.get("duckdb_version") == "1.5.6",
+                require(expected.get("query") == args.case and expected.get("duckdb_version") == DUCKDB_VERSION,
                         "Wrong native-oracle reference identity")
                 expected = expected["rows"]
             record(args.state, args.case, "eq", expected, actual)

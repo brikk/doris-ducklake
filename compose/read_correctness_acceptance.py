@@ -91,7 +91,7 @@ class ReadCorrectnessAcceptance(FullSmokeAcceptance):
         for key in ("SMOKE_RUN_ID", "PG_DB", "DATA_PATH", "PG_HOST", "PG_USER", "PG_PASSWORD", "S3_ENDPOINT", "S3_KEY_ID", "S3_SECRET"):
             args += ["-e", key]
         args += [self.result["images"]["python:3.12-slim"], "sh", "-ec",
-                 'pip install --quiet --no-cache-dir "duckdb==1.5.6" >&2; exec python /script.py']
+                 'pip install --quiet --no-cache-dir "duckdb==2.0.1" >&2; exec python /script.py']
         result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=600)
         (self.root / "native-seed.log").write_text(result.stderr.replace(self.password, "<redacted>"))
         require(result.returncode == 0, "Native fixture failed; inspect redacted native-seed.log")

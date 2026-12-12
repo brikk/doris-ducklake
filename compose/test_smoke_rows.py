@@ -17,11 +17,15 @@ class FakeConnection:
 
     def __init__(self, rows):
         self.rows = rows
+        self.last_sql = ""
 
-    def execute(self, *_args):
+    def execute(self, sql, *_args):
+        self.last_sql = sql
         return self
 
     def fetchall(self):
+        if "ducklake_metadata" in self.last_sql and "key = 'version'" in self.last_sql:
+            return [("1.0",)]
         return self.rows
 
     def close(self):
@@ -39,7 +43,7 @@ class WriteHelperRowsTests(unittest.TestCase):
                      [(1.0, "alice"), (2, "bob"), (3, "charlie")]):
             with self.subTest(rows=rows):
                 module = ModuleType("duckdb")
-                module.__version__ = "1.5.6"
+                module.__version__ = "2.0.1"
                 module.connect = lambda: FakeConnection(rows)
                 spec = importlib.util.spec_from_file_location("write_helper_under_test", Path(__file__).with_name("w2-insert.py"))
                 helper = importlib.util.module_from_spec(spec)

@@ -12,8 +12,8 @@ deployment recipe. Commands run from the repository root.
   with `--pull=never`.
 - The sibling `trino-ducklake-dev_default` network with PostgreSQL and MinIO up. The smoke
   driver starts only those services, not the shared-lake bootstrap.
-- For the full smoke: DuckDB 1.5.6 for seeding. For the acceptance controllers additionally
-  the exact PostgreSQL/MinIO/helper images, `minio/mc`, and a DuckDB 1.5.6 CLI.
+- For the full smoke: DuckDB 2.0.1 for seeding. For the acceptance controllers additionally
+  the exact PostgreSQL/MinIO/helper images, `minio/mc`, and a DuckDB 2.0.1 CLI.
 
 ## Smoke
 

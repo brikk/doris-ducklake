@@ -125,6 +125,21 @@ class SmokeChecksTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checks.object_state(json.dumps(denied), 1, "", 0)
 
+    def test_rows_requires_pinned_duckdb_oracle_version(self):
+        import io
+        from unittest.mock import patch
+
+        rows = [[1, "O"], [2, "O"], [3, "O"], [4, "O"], [5, "O"]]
+        stdin_text = "\n".join(json.dumps(row) for row in rows) + "\n"
+        bad_expected = json.dumps({"query": "tpch_sample", "duckdb_version": "1.5.6", "rows": rows})
+        good_expected = json.dumps({"query": "tpch_sample", "duckdb_version": "2.0.1", "rows": rows})
+        with patch("sys.stdin", io.StringIO(stdin_text)), patch("sys.stderr", io.StringIO()), \
+                patch("sys.argv", ["smoke_checks.py", "rows", "--state", str(self.path), "--case", "tpch_sample", "--expected", bad_expected]):
+            self.assertEqual(checks.main(), 1)
+        with patch("sys.stdin", io.StringIO(stdin_text)), \
+                patch("sys.argv", ["smoke_checks.py", "rows", "--state", str(self.path), "--case", "tpch_sample", "--expected", good_expected]):
+            self.assertEqual(checks.main(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,10 +30,10 @@ class FullSmokeAcceptance(Acceptance):
         self.result["schema"] = "doris-full-smoke-live-acceptance-v1"
         config = json.loads(self.substrate_file.read_text())
         config["services"]["bootstrap"] = {"image": self.result["images"]["python:3.12-slim"],
-            "environment": {"DUCKDB_VERSION": "1.5.6", "PG_PORT": "5432"},
+            "environment": {"DUCKDB_VERSION": "2.0.1", "PG_PORT": "5432"},
             "volumes": ["./bootstrap:/bootstrap:ro"],
             "mem_limit": "1g", "memswap_limit": "1g", "cpus": 1,
-            "command": ["sh", "-ec", 'pip install --quiet --no-cache-dir "duckdb==1.5.6"; exec python /bootstrap/init_ducklake.py']}
+            "command": ["sh", "-ec", 'pip install --quiet --no-cache-dir "duckdb==2.0.1"; exec python /bootstrap/init_ducklake.py']}
         write_json(self.substrate_file, config)
 
     def full_phase(self, name, corrupt=False, bundle="B"):

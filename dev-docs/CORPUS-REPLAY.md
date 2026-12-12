@@ -56,7 +56,7 @@ failures, and distinguishes 1.1 halts from files that ran to the end.
 python3 compose/corpus_acceptance.py \
   --bundle-a build/distributions/doris-ducklake-0.0.1-plugin.zip \
   --bundle-b build/f24-acceptance-B/distributions/doris-ducklake-0.0.1-plugin.zip \
-  --duckdb /absolute/path/to/duckdb-1.5.6 \
+  --duckdb /absolute/path/to/duckdb-2.0.1 \
   --evidence-root build/validation/<name> \
   [--file-list /absolute/path/selection.txt]
 ```

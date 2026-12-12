@@ -24,6 +24,7 @@ try:
                           "FROM metadata.public.ducklake_column WHERE table_id=(SELECT table_id FROM metadata.public.ducklake_table "
                           "WHERE table_name='default_nested' AND end_snapshot IS NULL) ORDER BY column_id").fetchall()
     version = con.execute("SELECT value FROM metadata.public.ducklake_metadata WHERE key='version' AND scope IS NULL").fetchall()
+    assert version == [("1.0",)], f"Unexpected DuckLake format version: {version}"
     files = con.execute("SELECT data_file FROM ducklake_list_files('lake','default_nested',schema=>'tpch')").fetchall()
     assert files
     footers = [con.execute("SELECT name,field_id FROM parquet_schema(?)", [row[0]]).fetchall() for row in files]

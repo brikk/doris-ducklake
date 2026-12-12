@@ -333,6 +333,8 @@ def fake_docker_command(lock):
                 return 1
         elif "key = 'data_path'" in sql:
             print("s3://ducklake/data/" if scenario == "wrong_path" else DATA_PATH)
+        elif "key = 'version'" in sql:
+            print("1.1" if scenario == "wrong_version" else "1.0")
         elif "COUNT(*) FROM ducklake_snapshot" in sql:
             print(3 if scenario == "wrong_expiry" else 1 if argv in previous else 3)
         elif "COUNT(*) FROM ducklake_schema" in sql:
@@ -475,7 +477,7 @@ def fake_docker_command(lock):
             rows = {"tpch_sample": [[i, "O"] for i in range(1, 6)], "delete_rows": [[i, "O"] for i in range(8, 101)],
                     "filter_rows": [[i, "O"] for i in range(1, 6)],
                     "nullable_rows": FIXTURES["nullable"], "defaults": FIXTURES["defaults"]}[query]
-            print(json.dumps({"query": query, "duckdb_version": "1.5.6", "rows": rows}))
+            print(json.dumps({"query": query, "duckdb_version": "2.0.1", "rows": rows}))
         return 0
     if argv[0] == "run" and ("minio/mc:latest" in argv or "mc-image-id" in argv):
         command = argv[-1]
@@ -612,6 +614,8 @@ class SmokeDriverTests(unittest.TestCase):
                     stages.append(("database", argv))
                 elif "key = 'data_path'" in sql:
                     stages.append(("path", argv))
+                elif "key = 'version'" in sql:
+                    stages.append(("version", argv))
             elif argv[0] == "compose" and "run" in argv:
                 stages.append(("bootstrap", argv))
             elif argv[0] == "run" and ("minio/mc:latest" in argv or "mc-image-id" in argv):
@@ -641,7 +645,7 @@ class SmokeDriverTests(unittest.TestCase):
         self.assert_infrastructure_only_up()
         stages = self.allocation_calls()
         self.assertEqual([name for name, _ in stages],
-                         ["uuid", "bucket", "prefix", "database", "bootstrap", "path"])
+                         ["uuid", "bucket", "prefix", "database", "bootstrap", "path", "version"])
         stage_indexes = [self.calls.index(argv) for _, argv in stages]
         self.assertEqual(stage_indexes, sorted(stage_indexes))
         copied = [record for record in self.records if record["argv"][0] == "cp"
@@ -681,12 +685,13 @@ class SmokeDriverTests(unittest.TestCase):
             "S3_SECRET=minioadmin", "S3_BUCKET=ducklake", f"S3_DATA_PREFIX={PREFIX}",
             "TPCH_SCHEMA=tpch", "TPCH_SCALE_FACTOR=0.01",
         ])
-        self.assertEqual(self.records[stage_indexes[4]]["duckdb_version"], "1.5.6")
+        self.assertEqual(self.records[stage_indexes[4]]["duckdb_version"], "2.0.1")
 
         helpers = [argv for argv in self.calls if argv[0] == "run" and ("python:3.12-slim" in argv or "helper-image-id" in argv)]
         helper_scripts = []
         verify_tables = []
         for argv in helpers:
+            self.assertIn("duckdb==2.0.1", argv[-1])
             mounts = option_values(argv, "-v")
             self.assertIn(f"{self.compose}/smoke_lake.py:/smoke_lake.py:ro", mounts)
             script_mounts = [mount for mount in mounts if mount.endswith(":/script.py:ro")]
@@ -1256,7 +1261,7 @@ class SmokeDriverTests(unittest.TestCase):
     def assert_rejected_at(self, scenario, stage, token=TOKEN):
         self.assertNotEqual(self.run_driver(scenario=scenario, token=token).returncode, 0, self.output)
         stages = self.allocation_calls()
-        expected = ["uuid", "bucket", "prefix", "database", "bootstrap", "path"]
+        expected = ["uuid", "bucket", "prefix", "database", "bootstrap", "path", "version"]
         self.assertEqual([name for name, _ in stages], expected[:expected.index(stage) + 1])
         # Every command after allocation starts must be a preflight command, and
         # the failed preflight must be the last Docker call (no best-effort reuse).
@@ -1281,6 +1286,9 @@ class SmokeDriverTests(unittest.TestCase):
 
     def test_wrong_persisted_path_stops_before_catalog_or_helper_mutations(self):
         self.assert_rejected_at("wrong_path", "path")
+
+    def test_wrong_persisted_version_stops_before_catalog_or_helper_mutations(self):
+        self.assert_rejected_at("wrong_version", "version")
 
     def test_malformed_token_stops_before_storage_or_database_allocation(self):
         for token in ("", TOKEN[:-1], TOKEN + "0", TOKEN.upper(), "g" * 32,

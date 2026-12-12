@@ -59,7 +59,7 @@ native_helper() {
         -e "PG_USER=$SMOKE_PG_USER" -e "PG_PASSWORD=$SMOKE_PG_PASSWORD" \
         -e "S3_ENDPOINT=$SMOKE_MINIO_CONTAINER:9000" -e "S3_KEY_ID=$SMOKE_S3_KEY_ID" -e "S3_SECRET=$SMOKE_S3_SECRET" \
         -e "DATA_PATH=$SMOKE_DATA_PATH" "$@" "$SMOKE_PYTHON_IMAGE" sh -ec '
-          pip install --quiet --no-cache-dir "duckdb==1.5.6" >&2
+          pip install --quiet --no-cache-dir "duckdb==2.0.1" >&2
           exec python /script.py
         '
 }
@@ -100,12 +100,14 @@ mc_run "mc mb --ignore-existing m/ducklake"
 prefix_contents=$(mc_run "mc ls '$SMOKE_MC_ROOT'")
 if [[ -n "$prefix_contents" ]]; then log "Smoke prefix already exists; refusing to overwrite any objects."; exit 1; fi
 docker exec "$SMOKE_PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U "$SMOKE_PG_USER" -d postgres -c "CREATE DATABASE $SMOKE_PG_DB TEMPLATE template0;"
-DUCKDB_VERSION=1.5.6 docker compose -f "$TRINO_COMPOSE" run --rm --no-deps \
+DUCKDB_VERSION=2.0.1 docker compose -f "$TRINO_COMPOSE" run --rm --no-deps \
     -e "PG_HOST=$SMOKE_PG_CONTAINER" -e "PG_DB=$SMOKE_PG_DB" -e "PG_USER=$SMOKE_PG_USER" -e "PG_PASSWORD=$SMOKE_PG_PASSWORD" \
     -e "S3_ENDPOINT=$SMOKE_MINIO_CONTAINER:9000" -e "S3_KEY_ID=$SMOKE_S3_KEY_ID" -e "S3_SECRET=$SMOKE_S3_SECRET" \
     -e S3_BUCKET=ducklake -e "S3_DATA_PREFIX=$SMOKE_PREFIX" -e TPCH_SCHEMA=tpch -e TPCH_SCALE_FACTOR=0.01 bootstrap
 persisted_path=$(psql_c "SELECT value FROM ducklake_metadata WHERE key = 'data_path';")
 if [[ "$persisted_path" != "$SMOKE_DATA_PATH" ]]; then log "Seeded catalog data_path does not match the owned warehouse."; exit 1; fi
+persisted_version=$(psql_c "SELECT value FROM ducklake_metadata WHERE key = 'version' AND scope IS NULL;")
+if [[ "$persisted_version" != "1.0" ]]; then log "Seeded catalog version '$persisted_version' is not 1.0."; exit 1; fi
 
 CURRENT_CHECK=tpch_counts
 fe_sql "$(checks catalog-sql --expected create)"

@@ -40,14 +40,16 @@ try:
                 [2,None,None,None,None,None,None,None,None,None,None],
                 [3,None,None,None,None,None,None,None,None,None,None]]
     assert [list(row) for row in values] == expected
+    version = con.execute("SELECT value FROM metadata.public.ducklake_metadata WHERE key='version' AND scope IS NULL").fetchall()
+    assert version == [("1.0",)], f"Unexpected DuckLake format version: {version}"
     files = con.execute("SELECT data_file FROM ducklake_list_files('lake','n03',schema=>'tpch')").fetchall()
     assert files
     footers = [con.execute("SELECT name,field_id FROM parquet_schema(?)", [row[0]]).fetchall() for row in files]
     identities = {(name, field_id) for field_id, name, _, _, _ in columns}
     for footer in footers:
         assert {(name, field_id) for name, field_id in footer if field_id is not None} == identities
-    print(json.dumps({"duckdb": duckdb.__version__, "columns": columns, "expected": expected, "files": files,
-                      "parquet_field_ids": footers, "boolean_dictionary": {
+    print(json.dumps({"duckdb": duckdb.__version__, "format_version": version, "columns": columns, "expected": expected,
+                      "files": files, "parquet_field_ids": footers, "boolean_dictionary": {
                           "file": boolean_file, "encodings": boolean_encodings, "rows": boolean_values}}))
 finally:
     con.close()
