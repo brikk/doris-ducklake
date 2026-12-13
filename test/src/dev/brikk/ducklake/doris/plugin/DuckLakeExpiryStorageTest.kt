@@ -52,11 +52,15 @@ internal class DuckLakeExpiryStorageTest {
                 storage.client.makeBucket(MakeBucketArgs.builder().bucket(bucket).build())
                 val retainedBytes = "still-owned".toByteArray()
                 val youngBytes = "young-same-id".toByteArray()
+                val agedPlusYoungBytes = "aged-plus-young-same-path".toByteArray()
+                val agedPlusUndatedBytes = "aged-plus-undated-same-path".toByteArray()
                 storage.putRaw(bucket, "warehouse/a/live-a.parquet", retainedBytes)
                 storage.putRaw(bucket, "warehouse/old-1.parquet", byteArrayOf(1))
                 storage.putRaw(bucket, "warehouse/old-2.parquet", byteArrayOf(2))
                 storage.putRaw(bucket, "warehouse/old-3.parquet", byteArrayOf(3))
                 storage.putRaw(bucket, "warehouse/young-same-id.parquet", youngBytes)
+                storage.putRaw(bucket, "warehouse/aged-and-young.parquet", agedPlusYoungBytes)
+                storage.putRaw(bucket, "warehouse/aged-and-undated.parquet", agedPlusUndatedBytes)
                 f.sql("UPDATE ducklake_metadata SET value='s3://$bucket/warehouse/' WHERE key='data_path' AND scope IS NULL")
                 f.sql("UPDATE ducklake_schema SET path='',path_is_relative=true")
                 f.sql("UPDATE ducklake_table SET path='a/',path_is_relative=true WHERE table_id=${f.a}")
@@ -67,7 +71,11 @@ internal class DuckLakeExpiryStorageTest {
                     "(801,'old-1.parquet',true,'2000-01-01')," +
                     "(801,'young-same-id.parquet',true,now()+interval '1 day')," +
                     "(802,'old-2.parquet',true,'2000-01-01')," +
-                    "(803,'old-3.parquet',true,'2000-01-01')")
+                    "(803,'old-3.parquet',true,'2000-01-01')," +
+                    "(804,'aged-and-young.parquet',true,'2000-01-01')," +
+                    "(805,'s3a://$bucket/warehouse/aged-and-young.parquet',false,now()+interval '1 day')," +
+                    "(806,'aged-and-undated.parquet',true,'2000-01-01')," +
+                    "(807,'aged-and-undated.parquet',true,NULL)")
 
                 val store = S3WarehouseBlobStore.fromProperties(storage.properties)
                 val tight = DuckLakeProcedureOps(
@@ -82,26 +90,28 @@ internal class DuckLakeExpiryStorageTest {
                     .hasMessageContaining("traversed entry budget")
                 // Zero partial deletions or cancellations when budget fails on a later page.
                 assertThat(storage.getRaw(bucket, "warehouse/old-1.parquet")).isEqualTo(byteArrayOf(1))
-                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(6)
+                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(10)
 
                 val ops = DuckLakeProcedureOps(
                     f.catalog,
                     storage.properties + mapOf(DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "2"),
                 ) { store }
-                // Dry run previews ALL eligible pages (3), and NEVER cancels exact retained-owned obsolete tuples.
+                // Dry run previews ALL eligible non-protected pages (3), never cancelling or counting protected overlaps.
                 val dry = ops.execute(null, null, "cleanup_old_files", mapOf("dry_run" to "true"), null, emptyList())
                 assertThat(dry.rows.single()).containsExactly("true", "7d", "3", "0")
-                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(6)
+                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(10)
 
                 val res = ops.execute(null, null, "cleanup_old_files", emptyMap(), null, emptyList())
                 assertThat(res.rows.single()).containsExactly("false", "7d", "3", "0")
-                // Exact retained-owned ($liveFileId) cancelled; path-overlap (800) deferred; young (801) preserved.
-                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(2)
+                // Exact retained-owned ($liveFileId) cancelled; path-overlap (800), young (801),
+                // aged+young (804,805), and aged+undated (806,807) all preserved without deletion or ack.
+                assertThat(f.count("files_scheduled_for_deletion")).isEqualTo(6)
                 assertThat(f.scalar("SELECT count(*) FROM ducklake_files_scheduled_for_deletion WHERE data_file_id=$liveFileId")).isZero()
-                assertThat(f.scalar("SELECT count(*) FROM ducklake_files_scheduled_for_deletion WHERE data_file_id=800")).isEqualTo(1)
-                assertThat(f.scalar("SELECT count(*) FROM ducklake_files_scheduled_for_deletion WHERE data_file_id=801")).isEqualTo(1)
+                assertThat(f.scalar("SELECT count(*) FROM ducklake_files_scheduled_for_deletion WHERE data_file_id IN (800,801,804,805,806,807)")).isEqualTo(6)
                 assertThat(storage.getRaw(bucket, "warehouse/a/live-a.parquet")).isEqualTo(retainedBytes)
                 assertThat(storage.getRaw(bucket, "warehouse/young-same-id.parquet")).isEqualTo(youngBytes)
+                assertThat(storage.getRaw(bucket, "warehouse/aged-and-young.parquet")).isEqualTo(agedPlusYoungBytes)
+                assertThat(storage.getRaw(bucket, "warehouse/aged-and-undated.parquet")).isEqualTo(agedPlusUndatedBytes)
                 for (deletedKey in listOf("warehouse/old-1.parquet", "warehouse/old-2.parquet", "warehouse/old-3.parquet")) {
                     assertThatThrownBy {
                         storage.client.statObject(StatObjectArgs.builder().bucket(bucket).`object`(deletedKey).build())

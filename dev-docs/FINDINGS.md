@@ -72,7 +72,7 @@ commands in the archive.
 | N05 | Test scan-wide/per-range thrift ownership with engine-prepopulated descriptors. |
 | N06 | JDBC deregistration belongs to plugin unload, not individual catalog close. |
 | N08 | Define wider orphan scope for absolute table/schema roots outside the selected directory. |
-| N09 | **Partial:** orphan and scheduled cleanup now use pinned read sessions, bounded SQL paging (`listScheduledFilePage`, `listScheduledFileReferencePage`, `listRetainedFileReferencePage`), streaming S3 `ListObjectsV2` paging with raw/dir budgets, cancellation checks and fresh-snapshot race guards; remaining catalog-backed gaps are `listProtectedScheduledFileReferencePage` (aged+young/undated same-path overlap) and bounded SQL point owner lookup for scope resolution. |
+| N09 | **Partial:** orphan and scheduled cleanup now use pinned read sessions, bounded SQL paging (`listScheduledFilePage`, `listProtectedScheduledFileReferencePage`, `listScheduledFileReferencePage`, `listRetainedFileReferencePage`), streaming S3 `ListObjectsV2` paging with raw/dir budgets, cancellation checks and fresh-snapshot race guards; remaining gaps are bounded SQL point owner lookup for scope resolution (`getSchema`/`getTable`) and progress reporting. |
 | N10 | Retention is not a lock against long writers or concurrent imported old objects. |
 | N11 | Directory boundary required for path relativization; `/table2` is not inside `/table`. |
 | N12 | Reject field IDs outside the native Int range, including write dictionaries. |

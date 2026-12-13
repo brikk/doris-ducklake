@@ -65,14 +65,16 @@ codepoint collation (F06).
   result row. ALTER on one table is not catalog-wide authority (F02).
 - `expire_snapshots` commits before cleanup runs; a cleanup failure must not be retried as
   another expiry. The error says to resume with `cleanUpExpiredObjects`.
-- `cleanup_old_files` plans all eligible scheduled pages via `listScheduledFilePage` and
-  scans retained DATA and DELETE references once inside one pinned `readSession` under hard
-  SQL page (`1..1024`) and aggregate entry/byte budgets before any deletion. Before live
-  effects it verifies `currentSnapshotId` has not advanced and cancels exact retained-owned
-  obsolete schedule tuples via `removeSelectedScheduledFiles` (never in dry runs; distinct
-  from path-overlap deferred entries, which stay untouched), then deletes eligible blobs and
-  acknowledges exact succeeded tuples in bounded chunks outside the read session. Failed
-  deletes keep their schedule rows for retry.
+- `cleanup_old_files` plans all eligible scheduled pages via `listScheduledFilePage`,
+  scans retained DATA and DELETE references once, and scans protected (young/equal/future/undated)
+  scheduled references via `listProtectedScheduledFileReferencePage` inside one pinned
+  `readSession` under hard SQL page (`1..1024`) and aggregate entry/byte budgets before any
+  deletion. Before live effects it verifies `currentSnapshotId` has not advanced and cancels
+  exact retained-owned obsolete schedule tuples via `removeSelectedScheduledFiles` (never in
+  dry runs; distinct from path-overlap and young/undated-scheduled deferred entries, which
+  stay untouched and unacknowledged), then deletes eligible blobs and acknowledges exact
+  succeeded tuples in bounded chunks outside the read session. Failed deletes keep their
+  schedule rows for retry.
 - `remove_orphan_files` pages both retained kinds (DATA and DELETE, resolved in table
   namespaces) and the complete scheduled queue (`listScheduledFileReferencePage`, including
   young and undated rows, resolved in the global catalog root namespace) inside one pinned

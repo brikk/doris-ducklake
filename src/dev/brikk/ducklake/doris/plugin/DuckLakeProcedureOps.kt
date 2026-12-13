@@ -249,6 +249,10 @@ internal class DuckLakeProcedureOps(
         cleanupScanner.collectRetainedReferences(
             DucklakeFileKind.DELETE, rootDataPath, tracker, CLEANUP_OLD_FILES, retained::add,
         )
+        val protectedScheduled = KnownPathIndex()
+        cleanupScanner.collectProtectedScheduledReferences(
+            cutoff, rootDataPath, protectedScheduled, tracker, CLEANUP_OLD_FILES,
+        )
 
         val obsoleteRetained = LinkedHashSet<DucklakeScheduledFileEntry>()
         val deletableByUri = LinkedHashMap<String, MutableList<DucklakeScheduledFileEntry>>()
@@ -259,8 +263,9 @@ internal class DuckLakeProcedureOps(
                         tracker.recordBytes("obsolete retained schedule set", entry.path)
                     }
                 }
-                retained.containsPath(uri) -> {
-                    // Path-overlap deferred: protect the retained file and leave the schedule tuple untouched.
+                retained.containsPath(uri) || protectedScheduled.contains(uri) -> {
+                    // Deferred: overlaps a retained file or a young/equal/future/undated scheduled entry.
+                    // Never physically delete and never acknowledge/remove the entry.
                 }
                 else -> {
                     deletableByUri.computeIfAbsent(uri) { mutableListOf() }.add(entry)

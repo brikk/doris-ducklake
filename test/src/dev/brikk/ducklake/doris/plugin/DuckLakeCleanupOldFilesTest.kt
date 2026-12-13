@@ -12,6 +12,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileEntry
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 
 import org.apache.doris.connector.spi.DorisConnectorException
@@ -325,6 +326,87 @@ internal class DuckLakeCleanupOldFilesTest {
     }
 
     @Test
+    fun defersAgedScheduledEntriesWhenSameResolvedPathHasYoungOrUndatedScheduledRow() {
+        val agedOverlappingYoung = scheduled(1L, "shared/ducklake-young.parquet", relative = true)
+        val agedOverlappingUndated = scheduled(2L, "s3://ducklake/data/shared/ducklake-undated.parquet", relative = false)
+        val agedIndependent = scheduled(3L, "shared/ducklake-safe.parquet", relative = true)
+        val protectedRefs = listOf(
+            DucklakeScheduledFileReference(101L, "s3a://ducklake/data/shared/ducklake-young.parquet", false),
+            DucklakeScheduledFileReference(102L, "shared/ducklake-undated.parquet", true),
+            DucklakeScheduledFileReference(103L, "shared/ducklake-other-future.parquet", true),
+        )
+        val cat = FakeCatalog(
+            scheduled = mutableListOf(agedOverlappingYoung, agedOverlappingUndated, agedIndependent),
+            protectedScheduled = protectedRefs,
+        )
+        val store = FakeBlobStore()
+        val props = mapOf(
+            "storage.warehouse" to "s3://ducklake/data",
+            DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "2",
+        )
+
+        val dry = ops(cat, store, props).execute(
+            null, null, "cleanup_old_files",
+            mapOf("retention_threshold" to "30d", "dry_run" to "true"), null, emptyList(),
+        )
+        assertThat(dry.rows.single()).containsExactly("true", "30d", "1", "0")
+        assertThat(store.deleteRequested).isEmpty()
+        assertThat(cat.protectedPageCursors).containsExactly(null, protectedRefs[1])
+
+        val live = ops(cat, store, props).execute(
+            null, null, "cleanup_old_files", mapOf("retention_threshold" to "30d"), null, emptyList(),
+        )
+        assertThat(live.rows.single()).containsExactly("false", "30d", "1", "0")
+        assertThat(store.deleteRequested).containsExactly("s3://ducklake/data/shared/ducklake-safe.parquet")
+        assertThat(cat.removedEntries).containsExactly(agedIndependent)
+        assertThat(cat.remainingScheduled()).containsExactlyInAnyOrder(agedOverlappingYoung, agedOverlappingUndated)
+    }
+
+    @Test
+    fun noPartialSideEffectsWhenProtectedScheduledScanExceedsBudgetOrStalls() {
+        val eligible = scheduled(1L, "a/f1.parquet", true)
+        val protectedRefs = listOf(
+            DucklakeScheduledFileReference(10L, "b/p1.parquet", true),
+            DucklakeScheduledFileReference(11L, "b/p2.parquet", true),
+        )
+        val overBudget = FakeCatalog(
+            scheduled = mutableListOf(eligible),
+            protectedScheduled = protectedRefs,
+        )
+        val store = FakeBlobStore()
+        assertThatThrownBy {
+            ops(
+                overBudget, store,
+                mapOf(
+                    "storage.warehouse" to "s3://ducklake/data",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_MAX_TRAVERSED_ENTRIES to "2",
+                ),
+            ).execute(null, null, "cleanup_old_files", mapOf("retention_threshold" to "30d"), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java)
+            .hasMessageContaining("protected scheduled references")
+            .hasMessageContaining("traversed entry budget")
+        assertThat(store.deleteRequested).isEmpty()
+        assertThat(overBudget.removedEntries).isEmpty()
+
+        val stalled = FakeCatalog(
+            scheduled = mutableListOf(eligible),
+            protectedScheduled = protectedRefs,
+            stallProtectedCursor = true,
+        )
+        assertThatThrownBy {
+            ops(
+                stalled, store,
+                mapOf(
+                    "storage.warehouse" to "s3://ducklake/data",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "1",
+                ),
+            ).execute(null, null, "cleanup_old_files", mapOf("retention_threshold" to "30d"), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("cursor did not advance")
+        assertThat(store.deleteRequested).isEmpty()
+        assertThat(stalled.removedEntries).isEmpty()
+    }
+
+    @Test
     fun emptyScheduleDeletesNothingAndTouchesNoStorage() {
         val cat = FakeCatalog(scheduled = mutableListOf())
         val store = FakeBlobStore()
@@ -333,6 +415,7 @@ internal class DuckLakeCleanupOldFilesTest {
         )
         assertThat(store.deleteRequested).isEmpty()
         assertThat(cat.removedEntries).isEmpty()
+        assertThat(cat.protectedPageCursors).isEmpty()
         assertThat(res.rows.single()).containsExactly("false", "30d", "0", "0")
     }
 
@@ -404,16 +487,19 @@ internal class DuckLakeCleanupOldFilesTest {
 
     private class FakeCatalog(
         private val scheduled: MutableList<DucklakeScheduledFileEntry> = mutableListOf(),
+        private val protectedScheduled: List<DucklakeScheduledFileReference> = emptyList(),
         private val retainedData: List<DucklakeRetainedFileReference> = emptyList(),
         private val retainedDelete: List<DucklakeRetainedFileReference> = emptyList(),
         private val dataPath: String? = null,
         private val ignoreLimit: Boolean = false,
         private val stallScheduledCursor: Boolean = false,
+        private val stallProtectedCursor: Boolean = false,
         private val advanceSnapshotAfterFirstSession: Boolean = false,
         private val onRemove: (Collection<DucklakeScheduledFileEntry>) -> Unit = {},
     ) : DucklakeCatalog by throwingDelegate() {
 
         val pageCursors = mutableListOf<DucklakeScheduledFileEntry?>()
+        val protectedPageCursors = mutableListOf<DucklakeScheduledFileReference?>()
         val removedEntries = mutableListOf<DucklakeScheduledFileEntry>()
         val removeBatchSizes = mutableListOf<Int>()
         var retainedDataCalls = 0
@@ -464,6 +550,25 @@ internal class DuckLakeCleanupOldFilesTest {
             val startIndex = if (after == null) 0 else eligible.indexOf(after) + 1
             val tail = eligible.drop(startIndex)
             return if (ignoreLimit) tail else tail.take(limit)
+        }
+
+        override fun listProtectedScheduledFileReferencePage(
+            olderThan: Instant,
+            after: DucklakeScheduledFileReference?,
+            limit: Int,
+        ): List<DucklakeScheduledFileReference> {
+            check(inReadSession) { "listProtectedScheduledFileReferencePage must run inside a pinned readSession" }
+            require(limit in 1..1024) { "limit out of bounds: $limit" }
+            protectedPageCursors.add(after)
+            if (stallProtectedCursor && after != null) {
+                return listOf(after)
+            }
+            val youngFromQueue = scheduled
+                .filter { !it.scheduleStart.toInstant().isBefore(olderThan) }
+                .map { DucklakeScheduledFileReference(it.dataFileId, it.path, it.pathIsRelative) }
+            val combined = (protectedScheduled + youngFromQueue).distinct()
+            val startIndex = if (after == null) 0 else combined.indexOf(after) + 1
+            return combined.drop(startIndex).take(limit)
         }
 
         override fun listRetainedFileReferencePage(

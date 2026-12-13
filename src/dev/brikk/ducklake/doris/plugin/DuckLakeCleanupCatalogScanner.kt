@@ -143,6 +143,55 @@ internal class DuckLakeCleanupCatalogScanner(
     }
 
     @Suppress("ThrowsCount")
+    fun collectProtectedScheduledReferences(
+        cutoff: Instant,
+        rootDataPath: String?,
+        protectedPaths: KnownPathIndex,
+        tracker: CleanupBudgetTracker,
+        operation: String,
+    ) {
+        var after: DucklakeScheduledFileReference? = null
+        val pageSize = budget.sqlPageSize
+        var hasMore = true
+        while (hasMore) {
+            checkCancelled(operation)
+            val page = catalog.listProtectedScheduledFileReferencePage(cutoff, after, pageSize)
+            if (page.size > pageSize) {
+                throw DorisConnectorException(
+                    "$operation: catalog returned ${page.size} protected scheduled file references, " +
+                        "exceeding SQL page limit $pageSize",
+                )
+            }
+            if (page.isEmpty()) {
+                hasMore = false
+            } else {
+                if (after != null && page.any { it == after }) {
+                    throw DorisConnectorException(
+                        "$operation: protected scheduled file reference cursor did not advance past $after",
+                    )
+                }
+                for (ref in page) {
+                    if (ref.dataFileId < 0L) {
+                        throw DorisConnectorException(
+                            "$operation: invalid negative protected scheduled file id ${ref.dataFileId}",
+                        )
+                    }
+                    val resolved = resolveGlobalNamespacePath(
+                        ref.path,
+                        ref.pathIsRelative,
+                        rootDataPath,
+                        operation,
+                    )
+                    tracker.recordEntry("protected scheduled references", ref.path, resolved)
+                    protectedPaths.add(resolved)
+                }
+                after = page.last()
+                hasMore = page.size >= pageSize
+            }
+        }
+    }
+
+    @Suppress("ThrowsCount")
     fun collectScheduledReferences(
         rootDataPath: String?,
         known: KnownPathIndex,
