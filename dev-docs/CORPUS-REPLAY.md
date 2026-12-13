@@ -43,14 +43,19 @@ or DuckDB extension currently skips rather than fails (M14) — always read the 
   normalizes cells with `DorisValueNormalizer` (SQL NULL stays distinct from the string
   `NULL`), and compares.
 - Results report oracle checks, accepted / attempted / successful mirrors, skips and
-  failures separately.
+  failures separately. `DorisCorpusReplayTest` enforces positive engine mirror pass
+  thresholds via `CorpusReport.requireMirrorPasses` (not oracle pass totals): `100` for
+  full-corpus (`all`) conformance, `10` for the default starter dirs, and `1` for
+  selective file-list or custom-directory runs.
 
 ## Campaign controller
 
 `compose/corpus_acceptance.py` runs a full-directory or selected-file campaign on fresh
 UUID-owned infrastructure with resource limits (6 GiB, no swap, 300% CPU, one Gradle
-worker). It refuses zero successful mirrors and skipped/missing JUnit execution, keeps all
-failures, and distinguishes 1.1 halts from files that ran to the end.
+worker). It enforces the full-corpus positive mirror floor (`100` successful Doris
+mirrors; `1` for `--file-list` selective runs), refuses zero mirrors and skipped/missing
+JUnit execution, keeps all failures, and distinguishes 1.1 halts from files that ran to
+the end.
 
 ```sh
 python3 compose/corpus_acceptance.py \

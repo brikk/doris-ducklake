@@ -140,10 +140,11 @@ internal class DorisCorpusReplayTest {
     @Test
     fun corpusLakeReadsMirrorThroughDoris() {
         val discovery = CorpusRunner(corpusRoot, skipList)
-        val dirsProp = System.getProperty("ducklake.corpus.dirs", "general,catalog,time_travel,view")
+        val filesProp = System.getProperty("ducklake.corpus.files")
+        val dirsProp = System.getProperty("ducklake.corpus.dirs", DorisCorpusConformance.DEFAULT_DIRS)
         val files =
-            if (System.getProperty("ducklake.corpus.files") != null) {
-                val selected = Files.readAllLines(Path.of(System.getProperty("ducklake.corpus.files")))
+            if (filesProp != null) {
+                val selected = Files.readAllLines(Path.of(filesProp))
                 require(selected.isNotEmpty() && selected.distinct().size == selected.size) { "Empty/duplicate corpus selection" }
                 selected.map { name -> corpusRoot.resolve(name).normalize().also {
                     require(!Path.of(name).isAbsolute && it.startsWith(corpusRoot.normalize()) && Files.isRegularFile(it)) {
@@ -181,12 +182,7 @@ internal class DorisCorpusReplayTest {
         val report = CorpusReport(results)
         println(report.summary(maxFailures = MAX_FAILURES_SHOWN))
 
-        assertThat(report.failures)
-            .withFailMessage { "doris corpus-mirror failures:\n" + report.summary(maxFailures = MAX_FAILURES_SHOWN) }
-            .isEmpty()
-        assertThat(report.crashes)
-            .withFailMessage { "harness crashes:\n" + report.summary(maxFailures = MAX_FAILURES_SHOWN) }
-            .isEmpty()
+        DorisCorpusConformance.assertConforming(report, filesProp, dirsProp, MAX_FAILURES_SHOWN)
     }
 
     companion object {

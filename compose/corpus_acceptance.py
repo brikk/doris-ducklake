@@ -14,6 +14,8 @@ from plugin_preflight import file_hash, require
 
 
 CATALOG = "0.19.0"
+FULL_CORPUS_MIN_MIRROR_PASSES = 100
+SELECTED_CORPUS_MIN_MIRROR_PASSES = 1
 
 
 def selected_hashes(discovered, selection):
@@ -35,7 +37,8 @@ def gradle_init(project, output, properties, task="corpusReplayTest"):
     )
 
 
-def replay_measurements(xml, selected_files):
+def replay_measurements(xml, selected_files, min_mirror_passes=FULL_CORPUS_MIN_MIRROR_PASSES):
+    require(min_mirror_passes > 0, "Mirror pass threshold must be positive")
     suite = ET.fromstring(xml)
     counts = {key: int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")}
     require(counts["tests"] == 1 and counts["skipped"] == 0, "Full-corpus test did not execute")
@@ -47,11 +50,16 @@ def replay_measurements(xml, selected_files):
     require(int(files[-1]) == selected_files, "Full discovery coverage is incomplete")
     measured = dict(zip(("attempted", "passed", "failed", "skipped"), map(int, mirrors[-1])))
     require(measured["passed"] > 0, "No successful Doris mirrors; not counted as conformance")
+    require(
+        measured["passed"] >= min_mirror_passes,
+        f"Insufficient successful Doris mirrors ({measured['passed']} < {min_mirror_passes}); not counted as conformance",
+    )
     return {
         "junit": counts,
         "reported_files": int(files[-1]),
         "records": dict(zip(("ran_files", "passed", "failed", "skipped"), map(int, records[-1]))),
         "mirrors": measured,
+        "min_mirror_passes": min_mirror_passes,
         "timed_out_or_blocked": "TIMEOUT:" in stdout or "BLOCKED:" in stdout,
         "format_scope_halts": sum(map(int, re.findall(r"halted mid-file by format scope (\d+)", stdout))),
     }
@@ -91,6 +99,10 @@ class FullCorpusAcceptance(Acceptance):
         self.result["corpus_sha256"] = {str(p.relative_to(corpus)): file_hash(p) for p in sorted(corpus.rglob("*"))
                                        if p.is_file() and p.suffix in (".test", ".test_slow")}
         selection = getattr(self, "selected_files", None)
+        self.min_mirror_passes = (
+            SELECTED_CORPUS_MIN_MIRROR_PASSES if selection is not None else FULL_CORPUS_MIN_MIRROR_PASSES
+        )
+        self.result["min_mirror_passes"] = self.min_mirror_passes
         if selection is not None:
             self.result["corpus_sha256"] = selected_hashes(self.result["corpus_sha256"], selection)
             self.result.update(schema="doris-selected-corpus-campaign-v1", selected_files=selection)
@@ -186,7 +198,7 @@ class FullCorpusAcceptance(Acceptance):
         require(len(xmls) == 1, "Missing full-corpus XML; not counted as coverage")
         xml = xmls[0].read_text()
         (self.root / "corpusReplayTest.xml").write_text(xml)
-        self.result.update(replay_measurements(xml, len(self.result["corpus_sha256"])))
+        self.result.update(replay_measurements(xml, len(self.result["corpus_sha256"]), self.min_mirror_passes))
         require(all(file_hash(project / name) == digest for name, digest in self.result["source_sha256"].items()),
                 "Source changed during full-corpus campaign")
         require(all(file_hash(project / "ducklake/test/sql" / name) == digest
