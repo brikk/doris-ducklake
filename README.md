@@ -16,7 +16,7 @@ builds listed below.
 
 - **Doris source:** `9fb3e3a2a13f972a62cb999d5599fc8e8f17f306`, with matching FE and BE.
 - **Connector API:** 30.0; filesystem API 7.0; complete JNI API 6.0 distribution.
-- **Default catalog library:** 0.19.0; native test JDBC: 2.0.1.0.
+- **Default catalog library:** 0.20.0; native test JDBC: 2.0.1.0.
   Live interoperability fixtures also exercise DuckDB 2.0.1 / DuckLake 1.0.
 - **Plugin runtime:** Java 17. Building the plugin requires JDK 25.
 
