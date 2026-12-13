@@ -212,14 +212,33 @@ internal class DorisCorpusIsolationTest {
 
     private fun databaseName(rewritten: String): String = rewritten.substringAfter("dbname=").substringBefore(' ')
 
-    private fun withStartupProperties(block: () -> Unit) {
+    @Test
+    fun missingCorpusPrerequisitesFailLoudlyInsteadOfAssumptionSkipping() {
+        withStartupProperties(overrides = mapOf("ducklake.corpus.root" to directory.resolve("missing-corpus").toString())) {
+            assertThatThrownBy { DorisCorpusReplayTest().setUp() }
+                .isInstanceOf(AssertionError::class.java)
+                .hasMessageContaining("corpus submodule not initialized")
+        }
+        withStartupProperties(overrides = mapOf("doris.corpus.fe.url" to "jdbc:unregistered-fe://127.0.0.1:1/none")) {
+            assertThatThrownBy { DorisCorpusReplayTest().setUp() }
+                .isInstanceOf(AssertionError::class.java)
+                .hasMessageContaining("no live Doris FE")
+        }
+        withStartupProperties(overrides = mapOf("doris.corpus.pg.host.url" to "jdbc:postgresql://127.0.0.1:1/missing")) {
+            assertThatThrownBy { DorisCorpusReplayTest().setUp() }
+                .isInstanceOf(AssertionError::class.java)
+                .hasMessageContaining("substrate PostgreSQL not reachable")
+        }
+    }
+
+    private fun withStartupProperties(overrides: Map<String, String> = emptyMap(), block: () -> Unit) {
         val properties = mapOf(
             "ducklake.corpus.root" to directory.toString(),
             "doris.corpus.fe.url" to RecordingCorpusFeDriver.URL,
             "doris.corpus.pg.host.url" to server.getJdbcUrl(),
             "doris.corpus.pg.user" to server.getUser(),
             "doris.corpus.pg.password" to server.getPassword(),
-        )
+        ) + overrides
         val previous = properties.keys.associateWith(System::getProperty)
         try {
             properties.forEach(System::setProperty)

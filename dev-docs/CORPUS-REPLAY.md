@@ -23,8 +23,9 @@ DORIS_BE_PLATFORM=linux/amd64 compose/smoke.sh --up-only
 
 Defaults: FE at `127.0.0.1:9030`, PostgreSQL at `localhost:9432`
 (`doris.corpus.fe.url`, `doris.corpus.pg.host.url`, `…pg.user`, `…pg.password`). Forwarding
-of `-D` options into the forked test JVM is incomplete (M15), and a missing FE, PostgreSQL
-or DuckDB extension currently skips rather than fails (M14) — always read the mirror counts.
+of `-D` options into the forked test JVM is incomplete (M15). `corpusReplayTest` fails
+loudly when the corpus submodule, DuckDB extensions, FE, or PostgreSQL are unavailable
+instead of assumption-skipping.
 
 ## How it works
 

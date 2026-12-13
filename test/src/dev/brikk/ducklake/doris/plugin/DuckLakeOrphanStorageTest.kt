@@ -5,8 +5,10 @@ import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TestingDucklakePostgreSqlCatalogServer
 import io.minio.MakeBucketArgs
+import io.minio.PutObjectArgs
 import io.minio.StatObjectArgs
 import io.minio.errors.ErrorResponseException
+import java.io.ByteArrayInputStream
 import org.apache.doris.connector.spi.DorisConnectorException
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -113,6 +115,40 @@ internal class DuckLakeOrphanStorageTest {
         assertThat(result.deleted).isEmpty()
         assertThat(result.failed.keys).containsExactlyInAnyOrderElementsOf(refused)
         assertObjects(contents)
+    }
+
+    @Test
+    fun multiPageS3ListingTraversesOverOneThousandObjectsAndChargesRawEntries() {
+        val bucket = "f01-" + UUID.randomUUID().toString().replace("-", "")
+        storage.client.makeBucket(MakeBucketArgs.builder().bucket(bucket).build())
+        val total = 1_005
+        val payload = byteArrayOf(1)
+        for (i in 0 until total) {
+            storage.client.putObject(
+                PutObjectArgs.builder()
+                    .bucket(bucket)
+                    .`object`("paged/ducklake-%04d.parquet".format(i))
+                    .stream(ByteArrayInputStream(payload), 1L, -1L)
+                    .build(),
+            )
+        }
+        val store = S3WarehouseBlobStore.fromProperties(storage.properties)
+        val raw = mutableListOf<String>()
+        val seen = mutableListOf<BlobEntry>()
+        store.visit("s3://$bucket/paged", onRawEntry = raw::add, onEntry = seen::add)
+        assertThat(raw).hasSize(total)
+        assertThat(seen).hasSize(total)
+        assertThat(seen.first().uri).isEqualTo("s3://$bucket/paged/ducklake-0000.parquet")
+        assertThat(seen.last().uri).isEqualTo("s3://$bucket/paged/ducklake-1004.parquet")
+
+        val tight = DuckLakeCleanupBudget(maxTraversedEntries = 500).newTracker("remove_orphan_files")
+        assertThatThrownBy {
+            store.visit(
+                "s3://$bucket/paged",
+                onRawEntry = { uri -> tight.recordEntry("storage listing", uri) },
+                onEntry = {},
+            )
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("traversed entry budget")
     }
 
     private fun seed(scheme: String): DuckLakeTestCatalogBootstrap.IsolatedCatalog {

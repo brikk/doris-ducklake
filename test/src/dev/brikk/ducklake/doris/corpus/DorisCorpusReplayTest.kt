@@ -8,7 +8,6 @@ import dev.brikk.ducklake.corpus.CorpusReport
 import dev.brikk.ducklake.corpus.CorpusRunner
 import dev.brikk.ducklake.corpus.FileResult
 
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
@@ -17,8 +16,8 @@ import org.assertj.core.api.Assertions.assertThat
 
 /**
  * Replays the upstream DuckLake corpus with Doris mirroring the lake reads against
- * the DuckDB oracle. Driven by the `corpusReplayTest` gradle task; every
- * precondition is assume-gated, so a plain `test` run never fails on them:
+ * the DuckDB oracle. Driven by the explicit `corpusReplayTest` gradle task (excluded
+ * from `test`); missing prerequisites fail loudly rather than assumption-skipping:
  * a live compose cluster (`compose/smoke.sh --up-only`), `java.io.tmpdir` inside
  * the compose bind-mount so the containerized BE sees the oracle's files at the
  * same absolute paths, installable duckdb `ducklake`/`postgres` extensions, and an
@@ -112,10 +111,18 @@ internal class DorisCorpusReplayTest {
                     }
                 }
             }.isSuccess
-        assumeTrue(ducklakeOk, "ducklake/postgres duckdb extensions not installable (network?)")
-        assumeTrue(Files.isDirectory(corpusRoot), "corpus submodule not initialized at $corpusRoot")
-        assumeTrue(feAlive(), "no live Doris FE at 127.0.0.1:9030 — run compose/smoke.sh --up-only")
-        assumeTrue(pgAlive(), "substrate PostgreSQL not host-mapped at localhost:9432 — is the compose up?")
+        assertThat(ducklakeOk)
+            .withFailMessage("ducklake/postgres duckdb extensions not installable (network?)")
+            .isTrue()
+        assertThat(Files.isDirectory(corpusRoot))
+            .withFailMessage("corpus submodule not initialized at $corpusRoot")
+            .isTrue()
+        assertThat(feAlive())
+            .withFailMessage("no live Doris FE at ${System.getProperty("doris.corpus.fe.url", "jdbc:mysql://127.0.0.1:9030/?user=root")} — run compose/smoke.sh --up-only")
+            .isTrue()
+        assertThat(pgAlive())
+            .withFailMessage("substrate PostgreSQL not reachable at ${System.getProperty("doris.corpus.pg.host.url", "jdbc:postgresql://localhost:9432/ducklake")} — is the compose up?")
+            .isTrue()
         // Deliberately no sweep of leftover corpus_doris_* databases: a matching name
         // may belong to a concurrent run, and DorisReplayEngine.close() only reclaims
         // what it created itself.

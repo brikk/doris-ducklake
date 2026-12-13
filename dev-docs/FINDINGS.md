@@ -48,7 +48,7 @@ close F11 or expand nested support beyond the tested shapes.
 | M11 | Maintenance S3 session-token support and reader/maintenance credential parity. |
 | M12 | Reject unknown procedure args and duplicate case-folded keys before effects. |
 | M13 | Narrow exception-to-skip rules; unexpected missing relations or unsupported errors must fail. |
-| M14 | Explicit corpus tasks must fail missing prerequisites and require measured successful mirrors. |
+| M14 | **Closed:** explicit `corpusReplayTest` now fails loudly on missing prerequisites (no assumption-skip) and enforces positive Doris engine mirror thresholds (`100` full, `10` starter, `1` selective). |
 | M15 | Safe forwarding of forked-JVM endpoints/credentials and one consistent shared-path configuration. |
 | M16 | SQL rewrite must preserve literals/comments and quoted/Unicode names. |
 | M17 | Use context-correct SQL literal/identifier/libpq escaping and avoid secret logging. |

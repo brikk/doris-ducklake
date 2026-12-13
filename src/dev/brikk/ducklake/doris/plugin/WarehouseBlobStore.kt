@@ -9,11 +9,31 @@ import java.time.Instant
  */
 internal interface WarehouseBlobStore {
 
-    /** Per-object failures are reported, not thrown; deleting a missing object counts as success. */
+    /**
+     * Per-object storage failures are reported, not thrown; deleting a missing object counts as
+     * success. Thread interruption or cancellation must propagate and never be swallowed.
+     */
     fun delete(uris: Collection<String>): BlobDeleteResult
 
     /** Recursive; must not return objects outside [prefixUri]'s directory (`.../t` must not match `.../t2/`). */
     fun list(prefixUri: String): List<BlobEntry>
+
+    /**
+     * Streams listed objects under [prefixUri] one by one without buffering the full listing.
+     * [onRawEntry] runs for every raw storage entry (including directory markers and empty
+     * truncated pages) before filtering, so traversal/byte budgets and cancellation abort before
+     * any deletion.
+     */
+    fun visit(
+        prefixUri: String,
+        onRawEntry: (rawUri: String) -> Unit = {},
+        onEntry: (BlobEntry) -> Unit,
+    ) {
+        for (entry in list(prefixUri)) {
+            onRawEntry(entry.uri)
+            onEntry(entry)
+        }
+    }
 }
 
 internal data class BlobDeleteResult(
