@@ -2,10 +2,12 @@ package dev.brikk.ducklake.doris.plugin
 
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import java.util.function.Supplier
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeSchema
-import dev.brikk.ducklake.catalog.DucklakeTable
+import dev.brikk.ducklake.catalog.DucklakeFileKind
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileEntry
 import dev.brikk.ducklake.catalog.ExpireSnapshotsResult
 import dev.brikk.ducklake.catalog.TransactionConflictException
 
@@ -23,25 +25,21 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate
  * Maintenance procedures exposed as `ALTER TABLE <t> EXECUTE <proc>(...)`:
  *  - `expire_snapshots`: metadata only. Ends old snapshots and schedules their now-dead files for
  *    later deletion.
- *  - `cleanup_old_files`: physically deletes the blobs `expire_snapshots` scheduled, once older than
- *    a grace period, then drops their schedule rows.
- *  - `remove_orphan_files`: deletes DuckLake-managed residue (`ducklake-`-prefixed `.parquet` /
- *    `.puffin` / `.db`, see [OrphanFiles]) under the warehouse that no catalog row references and
- *    that is older than a grace period.
- *
- * Doris routes every `ALTER TABLE EXECUTE` for a connector through this one class and dispatches on
- * the procedure name, so argument parsing, validation and result shaping all live here.
- *
- * ## Catalog-wide vs. table-scoped
- * DuckLake snapshots are catalog-wide versions, not per-table ones, but Doris only offers the
- * table-scoped `ALTER TABLE <t> EXECUTE` syntax. Faking per-table expiry would be silently wrong, so
- * `expire_snapshots` runs catalog-wide, ignores which table was named, and says so in its result row
- * (`scope = "catalog-wide (ignores the named table)"`). `remove_orphan_files` is the one procedure
- * where the named table matters: its `scope` argument widens outward from that table.
+ *  - `cleanup_old_files`: plans all eligible scheduled pages (`listScheduledFilePage`) and scans
+ *    retained DATA/DELETE ownership once inside a pinned `readSession` under hard SQL/byte budgets.
+ *    Before live storage effects it verifies the catalog snapshot has not advanced and cancels exact
+ *    retained-owned obsolete schedule tuples (distinct from path-overlap deferred entries, and never
+ *    cancelled in dry runs), then deletes eligible blobs and acknowledges exact succeeded tuples in
+ *    bounded chunks.
+ *  - `remove_orphan_files`: pages retained DATA/DELETE references and the full scheduled queue
+ *    (`listScheduledFileReferencePage`, including young/undated rows) inside one pinned `readSession`,
+ *    streams storage listing under the same entry/byte budget, verifies the catalog snapshot has not
+ *    advanced before live effects, and deletes only old unreferenced managed residue.
  */
 internal class DuckLakeProcedureOps(
     private val catalog: DucklakeCatalog,
     private val properties: Map<String, String>,
+    private val isCancelled: () -> Boolean = { false },
     blobStoreProvider: (() -> WarehouseBlobStore)? = null,
 ) : ConnectorProcedureOps {
 
@@ -56,19 +54,19 @@ internal class DuckLakeProcedureOps(
             DuckLakeConnectorProperties.MAINTENANCE_MIN_RETENTION,
         )
 
-    // Scheduled-file paths are relative to the catalog data_path, not a table dir.
-    private val warehouseRoot: String? by lazy {
-        catalog.getDataPath() ?: properties[DuckLakeConnectorProperties.STORAGE_WAREHOUSE]
-    }
+    private val cleanupBudget: DuckLakeCleanupBudget = DuckLakeCleanupBudget.fromProperties(properties)
+
+    private val cleanupScanner: DuckLakeCleanupCatalogScanner = DuckLakeCleanupCatalogScanner(
+        catalog = catalog,
+        fallbackWarehouseRoot = properties[DuckLakeConnectorProperties.STORAGE_WAREHOUSE],
+        budget = cleanupBudget,
+        checkCancelled = ::checkCancelled,
+    )
 
     // Lazy so expire_snapshots never builds an S3 client and a missing credential only fails the
     // procedures that need storage.
     private val blobStore: WarehouseBlobStore by lazy {
         (blobStoreProvider ?: { S3WarehouseBlobStore.fromProperties(properties) })()
-    }
-
-    private val pathResolver: DuckLakePathResolver by lazy {
-        DuckLakePathResolver(catalog, properties[DuckLakeConnectorProperties.STORAGE_WAREHOUSE])
     }
 
     override fun getSupportedProcedures(): List<String> =
@@ -107,11 +105,6 @@ internal class DuckLakeProcedureOps(
         }
     }
 
-    /**
-     * Selection is either an explicit `snapshot_ids` list or everything older than
-     * `retention_threshold` (floored by [minRetentionMillis]). The catalog never expires the latest
-     * snapshot. A dry run only calls the read-only [DucklakeCatalog.listExpirableSnapshots].
-     */
     @Suppress("ThrowsCount")
     private fun expireSnapshots(properties: Map<String, String>): ConnectorProcedureResult {
         val args = CaseInsensitiveArgs(properties)
@@ -178,10 +171,6 @@ internal class DuckLakeProcedureOps(
         return ConnectorProcedureResult(RESULT_SCHEMA, listOf(row))
     }
 
-    /**
-     * Deletes are best-effort per file and only the successes have their schedule rows removed, so a
-     * partial run makes progress and is safely resumable.
-     */
     @Suppress("ThrowsCount")
     private fun cleanupOldFiles(properties: Map<String, String>): ConnectorProcedureResult {
         val args = CaseInsensitiveArgs(properties)
@@ -196,41 +185,107 @@ internal class DuckLakeProcedureOps(
             )
         }
         val cutoff: Instant = Instant.now().minusMillis(retentionMillis)
-        val scheduled = catalog.listFilesScheduledForDeletion(cutoff)
-        if (scheduled.isEmpty() || dryRun) {
-            return fileGcResult(dryRun, retention, deleted = 0, wouldDelete = scheduled.size, failed = 0)
+        val tracker = cleanupBudget.newTracker(CLEANUP_OLD_FILES)
+        val plan = planScheduledCleanup(cutoff, tracker)
+
+        if (dryRun) {
+            return fileGcResult(dryRun = true, retention, deleted = 0, wouldDelete = plan.deletableByUri.size, failed = 0)
+        }
+        if (plan.obsoleteRetainedEntries.isEmpty() && plan.deletableByUri.isEmpty()) {
+            return fileGcResult(dryRun = false, retention, deleted = 0, wouldDelete = 0, failed = 0)
         }
 
-        // URI → data_file_id so exactly the deleted rows are dropped.
-        val idByUri = LinkedHashMap<String, Long>(scheduled.size)
-        for (f in scheduled) {
-            idByUri[resolveScheduledUri(f.path, f.pathIsRelative)] = f.dataFileId
+        checkCancelled(CLEANUP_OLD_FILES)
+        verifySnapshotUnchanged(plan.pinnedSnapshotId, CLEANUP_OLD_FILES)
+
+        // Cancel exact retained-owned obsolete schedule tuples before storage effects so other
+        // queue consumers cannot delete still-retained files. Path-overlap entries stay deferred.
+        removeScheduledEntriesInChunks(plan.obsoleteRetainedEntries, CLEANUP_OLD_FILES)
+
+        val deletedUris = LinkedHashSet<String>()
+        val failedUris = LinkedHashSet<String>()
+        for (chunk in plan.deletableByUri.entries.chunked(cleanupBudget.sqlPageSize)) {
+            checkCancelled(CLEANUP_OLD_FILES)
+            val uris = chunk.map { it.key }
+            val outcome = blobStore.delete(uris)
+            deletedUris.addAll(outcome.deleted)
+            failedUris.addAll(outcome.failed.keys)
+
+            val ackEntries = LinkedHashSet<DucklakeScheduledFileEntry>()
+            for ((uri, entries) in chunk) {
+                if (uri in outcome.deleted) {
+                    ackEntries.addAll(entries)
+                }
+            }
+            removeScheduledEntriesInChunks(ackEntries, CLEANUP_OLD_FILES)
         }
 
-        val outcome = blobStore.delete(idByUri.keys)
-        val deletedIds = outcome.deleted.mapNotNull { idByUri[it] }
-        if (deletedIds.isNotEmpty()) {
-            catalog.removeScheduledFileRows(deletedIds)
-        }
         return fileGcResult(
             dryRun = false,
             retention = retention,
-            deleted = outcome.deleted.size,
-            wouldDelete = scheduled.size,
-            failed = outcome.failed.size,
+            deleted = deletedUris.size,
+            wouldDelete = deletedUris.size + failedUris.size,
+            failed = failedUris.size,
         )
     }
 
-    /**
-     * `scope` widens from the named table: `table` (default) scans its data dir, `schema` (alias
-     * `database`) scans the schema dir, `catalog` scans the warehouse root. Scanning the directory
-     * rather than per-table is what reaches failed-CREATE residue that has no catalog row.
-     *
-     * The known set is catalog-wide ([DucklakeCatalog.listAllReferencedFiles]) and includes files of
-     * dropped-but-unexpired tables and scheduled files, so neither time-travel data nor a pending
-     * cleanup can be deleted here. Table files resolve against their table path; scheduled files
-     * against the catalog root.
-     */
+    private fun planScheduledCleanup(
+        cutoff: Instant,
+        tracker: CleanupBudgetTracker,
+    ): ScheduledCleanupPlan = catalog.readSession(Supplier {
+        checkCancelled(CLEANUP_OLD_FILES)
+        val pinnedSnapshotId = catalog.currentSnapshotId
+        val rootDataPath = cleanupScanner.readRootDataPath(CLEANUP_OLD_FILES, tracker)
+        val eligible = cleanupScanner.collectEligibleScheduledPages(
+            cutoff, rootDataPath, tracker, CLEANUP_OLD_FILES,
+        )
+        if (eligible.isEmpty()) {
+            return@Supplier ScheduledCleanupPlan(pinnedSnapshotId, emptySet(), emptyMap())
+        }
+        val retained = RetainedOwnershipIndex()
+        cleanupScanner.collectRetainedReferences(
+            DucklakeFileKind.DATA, rootDataPath, tracker, CLEANUP_OLD_FILES, retained::add,
+        )
+        cleanupScanner.collectRetainedReferences(
+            DucklakeFileKind.DELETE, rootDataPath, tracker, CLEANUP_OLD_FILES, retained::add,
+        )
+        val protectedScheduled = KnownPathIndex()
+        cleanupScanner.collectProtectedScheduledReferences(
+            cutoff, rootDataPath, protectedScheduled, tracker, CLEANUP_OLD_FILES,
+        )
+
+        val obsoleteRetained = LinkedHashSet<DucklakeScheduledFileEntry>()
+        val deletableByUri = LinkedHashMap<String, MutableList<DucklakeScheduledFileEntry>>()
+        for ((entry, uri) in eligible) {
+            when {
+                retained.isExactOwner(entry.dataFileId, uri) -> {
+                    if (obsoleteRetained.add(entry)) {
+                        tracker.recordBytes("obsolete retained schedule set", entry.path)
+                    }
+                }
+                retained.containsPath(uri) || protectedScheduled.contains(uri) -> {
+                    // Deferred: overlaps a retained file or a young/equal/future/undated scheduled entry.
+                    // Never physically delete and never acknowledge/remove the entry.
+                }
+                else -> {
+                    deletableByUri.computeIfAbsent(uri) { mutableListOf() }.add(entry)
+                }
+            }
+        }
+        ScheduledCleanupPlan(pinnedSnapshotId, obsoleteRetained, deletableByUri)
+    })
+
+    private fun removeScheduledEntriesInChunks(
+        entries: Collection<DucklakeScheduledFileEntry>,
+        operation: String,
+    ) {
+        if (entries.isEmpty()) return
+        for (chunk in entries.chunked(cleanupBudget.sqlPageSize)) {
+            checkCancelled(operation)
+            catalog.removeSelectedScheduledFiles(chunk)
+        }
+    }
+
     @Suppress("ThrowsCount")
     private fun removeOrphanFiles(table: ConnectorTableHandle?, properties: Map<String, String>): ConnectorProcedureResult {
         val args = CaseInsensitiveArgs(properties)
@@ -251,90 +306,95 @@ internal class DuckLakeProcedureOps(
                     "use scope='schema'/'catalog' to widen from that table",
             )
 
-        val (_, scanRoots) = resolveOrphanScope(scope, handle)
-        val rootDataPath = pathResolver.rootDataPath()
-        val referenced = catalog.listAllReferencedFiles()
-        val knownPaths = buildSet {
-            referenced.tableFiles.forEach { ref ->
-                val schemaDataPath = DuckLakePathResolver.resolveScopedPath(
-                    ref.schemaPath,
-                    ref.schemaPathIsRelative,
-                    rootDataPath,
-                )
-                val tableDataPath = DuckLakePathResolver.resolveScopedPath(
-                    ref.tablePath,
-                    ref.tablePathIsRelative,
-                    schemaDataPath,
-                )
-                add(pathResolver.resolveFilePath(ref.path, ref.pathIsRelative, tableDataPath))
-            }
-            referenced.scheduledFiles.forEach { ref ->
-                add(pathResolver.resolveFilePath(ref.path, ref.pathIsRelative, rootDataPath))
-            }
-        }
+        val tracker = cleanupBudget.newTracker(REMOVE_ORPHAN_FILES)
+        val plan = catalog.readSession(Supplier {
+            checkCancelled(REMOVE_ORPHAN_FILES)
+            val pinnedSnapshotId = catalog.currentSnapshotId
+            val rootDataPath = cleanupScanner.readRootDataPath(REMOVE_ORPHAN_FILES, tracker)
+            val scanRoot = cleanupScanner.resolveOrphanScanRoot(
+                scope, handle, rootDataPath, tracker, REMOVE_ORPHAN_FILES,
+            )
+            val known = KnownPathIndex()
+            cleanupScanner.collectRetainedReferences(
+                DucklakeFileKind.DATA, rootDataPath, tracker, REMOVE_ORPHAN_FILES,
+            ) { _, uri -> known.add(uri) }
+            cleanupScanner.collectRetainedReferences(
+                DucklakeFileKind.DELETE, rootDataPath, tracker, REMOVE_ORPHAN_FILES,
+            ) { _, uri -> known.add(uri) }
+            cleanupScanner.collectScheduledReferences(rootDataPath, known, tracker, REMOVE_ORPHAN_FILES)
+            OrphanPlan(pinnedSnapshotId, scanRoot, known)
+        })
 
         val cutoff: Instant = Instant.now().minusMillis(retentionMillis)
-        val orphans = scanRoots
-            .flatMap { OrphanFiles.find(blobStore.list(it), knownPaths, cutoff) }
-            .distinct()
+        val orphans = LinkedHashSet<String>()
+        checkCancelled(REMOVE_ORPHAN_FILES)
+        blobStore.visit(
+            prefixUri = plan.scanRoot,
+            onRawEntry = { rawUri ->
+                checkCancelled(REMOVE_ORPHAN_FILES)
+                tracker.recordEntry("storage listing", rawUri)
+            },
+            onEntry = { entry ->
+                if (OrphanFiles.isOrphan(entry, plan.known, cutoff) && orphans.add(entry.uri)) {
+                    tracker.recordBytes("orphan candidate set", entry.uri)
+                }
+            },
+        )
 
         if (orphans.isEmpty() || dryRun) {
             return fileGcResult(dryRun, retention, deleted = 0, wouldDelete = orphans.size, failed = 0)
         }
-        val outcome = blobStore.delete(orphans)
+
+        checkCancelled(REMOVE_ORPHAN_FILES)
+        verifySnapshotUnchanged(plan.pinnedSnapshotId, REMOVE_ORPHAN_FILES)
+
+        var deleted = 0
+        var failed = 0
+        for (chunk in orphans.chunked(cleanupBudget.sqlPageSize)) {
+            checkCancelled(REMOVE_ORPHAN_FILES)
+            val outcome = blobStore.delete(chunk)
+            deleted += outcome.deleted.size
+            failed += outcome.failed.size
+        }
         return fileGcResult(
             dryRun = false,
             retention = retention,
-            deleted = outcome.deleted.size,
+            deleted = deleted,
             wouldDelete = orphans.size,
-            failed = outcome.failed.size,
+            failed = failed,
         )
     }
 
-    private fun resolveOrphanScope(
-        scope: OrphanScope,
-        handle: DuckLakeTableHandle,
-    ): Pair<List<Pair<DucklakeSchema, DucklakeTable>>, List<String>> = when (scope) {
-        OrphanScope.TABLE -> {
-            val schema = catalog.getSchema(handle.database, handle.snapshotId)
-                ?: throw DorisConnectorException("schema not found: ${handle.database}")
-            val tbl = catalog.getTable(handle.database, handle.table, handle.snapshotId)
-                ?: throw DorisConnectorException("table not found: ${handle.database}.${handle.table}")
-            listOf(schema to tbl) to listOf(pathResolver.resolveTableDataPath(schema, tbl))
+    /**
+     * Re-checks `currentSnapshotId` in a fresh read session before live storage or queue effects so
+     * concurrent commits during scanning (such as `add_files` importing already-aged files) fail
+     * closed rather than losing data. A snapshot check is not a reader/writer lease (N10).
+     */
+    private fun verifySnapshotUnchanged(pinnedSnapshotId: Long, operation: String) {
+        val freshSnapshotId = catalog.readSession(Supplier { catalog.currentSnapshotId })
+        if (freshSnapshotId != pinnedSnapshotId) {
+            throw DorisConnectorException(
+                "$operation aborted: catalog snapshot advanced from $pinnedSnapshotId to $freshSnapshotId " +
+                    "during enumeration; concurrent commits may have claimed listed files — retry",
+            )
         }
-        OrphanScope.SCHEMA -> {
-            val schema = catalog.getSchema(handle.database, handle.snapshotId)
-                ?: throw DorisConnectorException("schema not found: ${handle.database}")
-            catalog.listTables(schema.schemaId, handle.snapshotId).map { schema to it } to
-                listOf(pathResolver.resolveSchemaDataPath(schema))
-        }
-        OrphanScope.CATALOG ->
-            catalog.listSchemas(handle.snapshotId)
-                .flatMap { s -> catalog.listTables(s.schemaId, handle.snapshotId).map { s to it } } to
-                listOf(pathResolver.rootDataPath())
     }
 
-    private fun parseScope(raw: String?): OrphanScope {
+    private fun checkCancelled(operation: String) {
+        if (Thread.currentThread().isInterrupted() || isCancelled()) {
+            throw CancellationException("$operation cancelled")
+        }
+    }
+
+    private fun parseScope(raw: String?): DuckLakeCleanupCatalogScanner.OrphanScope {
         return when (raw?.trim()?.lowercase(Locale.ROOT)) {
-            null, "", "table" -> OrphanScope.TABLE
-            "schema", "database" -> OrphanScope.SCHEMA
-            "catalog" -> OrphanScope.CATALOG
+            null, "", "table" -> DuckLakeCleanupCatalogScanner.OrphanScope.TABLE
+            "schema", "database" -> DuckLakeCleanupCatalogScanner.OrphanScope.SCHEMA
+            "catalog" -> DuckLakeCleanupCatalogScanner.OrphanScope.CATALOG
             else -> throw DorisConnectorException(
                 "Invalid scope '$raw': expected 'table' (default), 'schema' (alias 'database'), or 'catalog'",
             )
         }
-    }
-
-    private fun resolveScheduledUri(path: String, isRelative: Boolean): String {
-        if (!isRelative) {
-            return path
-        }
-        val root = warehouseRoot
-            ?: throw DorisConnectorException(
-                "cleanup_old_files: relative scheduled path '$path' but no warehouse root " +
-                    "('storage.warehouse') is configured to resolve it against",
-            )
-        return if (root.endsWith("/")) root + path else "$root/$path"
     }
 
     /** On a dry run `deleted_file_count` reports what would be deleted. */
@@ -369,7 +429,17 @@ internal class DuckLakeProcedureOps(
         return ids.toSet()
     }
 
-    private enum class OrphanScope { TABLE, SCHEMA, CATALOG }
+    private data class ScheduledCleanupPlan(
+        val pinnedSnapshotId: Long,
+        val obsoleteRetainedEntries: Set<DucklakeScheduledFileEntry>,
+        val deletableByUri: Map<String, List<DucklakeScheduledFileEntry>>,
+    )
+
+    private data class OrphanPlan(
+        val pinnedSnapshotId: Long,
+        val scanRoot: String,
+        val known: KnownPathIndex,
+    )
 
     /** Doris may lowercase argument keys. */
     private class CaseInsensitiveArgs(properties: Map<String, String>) {

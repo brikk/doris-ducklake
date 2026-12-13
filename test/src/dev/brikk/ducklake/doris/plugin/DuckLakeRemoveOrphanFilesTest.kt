@@ -3,10 +3,14 @@ package dev.brikk.ducklake.doris.plugin
 import java.lang.reflect.Proxy
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.Supplier
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeFilePathRef
-import dev.brikk.ducklake.catalog.DucklakeReferencedFiles
+import dev.brikk.ducklake.catalog.DucklakeFileKind
+import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
@@ -17,33 +21,34 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 
 /**
- * Covers `remove_orphan_files`: the pure [OrphanFiles] selection (the `ducklake-` residue gate,
- * known-set exact match, directory-prefix guard, age grace) and the table/schema/catalog scope
- * orchestration in [DuckLakeProcedureOps] against a fake [WarehouseBlobStore] and catalog.
+ * Covers bounded `remove_orphan_files`: the pure [OrphanFiles] selection (including actual-path
+ * `.lance` ancestor detection rather than bucket name), pinned-session paging across DATA/DELETE
+ * and full scheduled queue (`listScheduledFileReferencePage`), global root vs table namespaces,
+ * root/schemaId/tableId scope gates, SQL+FS entry/byte budgets, fresh snapshot race control, and
+ * cancellation.
  */
 internal class DuckLakeRemoveOrphanFilesTest {
 
     private val now: Instant = Instant.parse("2026-07-10T00:00:00Z")
-    private val old: Instant = now.minusSeconds(30L * 24 * 3600) // 30d ago — past any grace period
-    private val recent: Instant = now.minusSeconds(60) // 1 min ago — inside any grace period
+    private val old: Instant = now.minusSeconds(30L * 24 * 3600)
+    private val recent: Instant = now.minusSeconds(60)
 
     // ---- OrphanFiles.find + isDucklakeManagedResidue (pure) ----
 
     @Test
     fun onlyDeletesDucklakeManagedResidue() {
-        // Only ducklake-prefixed managed residue is a candidate; foreign files, including a user's
-        // own non-ducklake parquet, are never deleted.
         val listed = listOf(
-            BlobEntry("s3://b/t/ducklake-1.parquet", old), // data residue → delete
-            BlobEntry("s3://b/t/ducklake-delete-2.parquet", old), // delete-file residue → delete
-            BlobEntry("s3://b/t/ducklake-3-delete.puffin", old), // DuckDB-named puffin delete → delete
-            BlobEntry("s3://b/t/ducklake-4.db", old), // DuckDB-format data → delete
-            BlobEntry("s3://b/t/data.parquet", old), // user's own parquet (no prefix) → keep
-            BlobEntry("s3://b/t/_SUCCESS", old), // Hive marker → keep
-            BlobEntry("s3://b/t/ducklake-5.parquet.crc", old), // checksum sidecar (wrong ext) → keep
-            BlobEntry("s3://b/t/ducklake-6.vortex", old), // vortex not managed by Doris → keep
-            BlobEntry("s3://b/t/ducklake-7.lance/part.lance", old), // lance member (no prefix on basename) → keep
-            BlobEntry("s3://b/t/notes.txt", old), // stray → keep
+            BlobEntry("s3://b/t/ducklake-1.parquet", old),
+            BlobEntry("s3://b/t/ducklake-delete-2.parquet", old),
+            BlobEntry("s3://b/t/ducklake-3-delete.puffin", old),
+            BlobEntry("s3://b/t/ducklake-4.db", old),
+            BlobEntry("s3://b/t/data.parquet", old),
+            BlobEntry("s3://b/t/_SUCCESS", old),
+            BlobEntry("s3://b/t/ducklake-5.parquet.crc", old),
+            BlobEntry("s3://b/t/ducklake-6.vortex", old),
+            BlobEntry("s3://b/t/ducklake-7.lance/part.lance", old),
+            BlobEntry("s3://b/t/dataset.lance/ducklake-8.parquet", old),
+            BlobEntry("s3://b/t/notes.txt", old),
         )
         assertThat(OrphanFiles.find(listed, emptySet(), now)).containsExactlyInAnyOrder(
             "s3://b/t/ducklake-1.parquet",
@@ -54,26 +59,37 @@ internal class DuckLakeRemoveOrphanFilesTest {
     }
 
     @Test
+    fun lanceAncestorCheckUsesActualObjectPathNotS3BucketName() {
+        // Bucket ending in .lance is NOT a .lance path ancestor -> managed orphan IS eligible.
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://analytics.lance/t/ducklake-orphan.parquet")).isTrue()
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3a://warehouse.LANCE/ducklake-orphan.db")).isTrue()
+        // Actual path ancestor ending in .lance -> protected even if basename looks ducklake-managed.
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/table.lance/ducklake-part.parquet")).isFalse()
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/TABLE.LANCE/sub/ducklake-part.puffin")).isFalse()
+        assertThat(OrphanFiles.isDucklakeManagedResidue("file:///data/ds.lance/ducklake-part.parquet")).isFalse()
+    }
+
+    @Test
     fun isDucklakeManagedResidueRules() {
         assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.parquet")).isTrue()
-        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.PARQUET")).isTrue() // case-insensitive ext
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.PARQUET")).isTrue()
         assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.puffin")).isTrue()
         assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.db")).isTrue()
-        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/data.parquet")).isFalse() // no prefix
-        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.vortex")).isFalse() // Doris omits
-        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.txt")).isFalse() // unmanaged ext
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/data.parquet")).isFalse()
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.vortex")).isFalse()
+        assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/ducklake-x.txt")).isFalse()
         assertThat(OrphanFiles.isDucklakeManagedResidue("s3://b/t/_SUCCESS")).isFalse()
     }
 
     @Test
     fun keepsKnownReferencedAndYoungResidue() {
         val listed = listOf(
-            BlobEntry("s3://b/t/ducklake-known.parquet", old), // referenced → keep
-            BlobEntry("s3://b/t/ducklake-orphan.parquet", old), // orphan → delete
-            BlobEntry("s3://b/t/ducklake-young.parquet", recent), // young → keep
+            BlobEntry("s3://b/t/ducklake-known.parquet", old),
+            BlobEntry("s3://b/t/ducklake-orphan.parquet", old),
+            BlobEntry("s3://b/t/ducklake-young.parquet", recent),
         )
         val known = setOf("s3://b/t/ducklake-known.parquet")
-        val cutoff = now.minusSeconds(7L * 24 * 3600) // 7d grace
+        val cutoff = now.minusSeconds(7L * 24 * 3600)
         assertThat(OrphanFiles.find(listed, known, cutoff)).containsExactly("s3://b/t/ducklake-orphan.parquet")
     }
 
@@ -83,7 +99,7 @@ internal class DuckLakeRemoveOrphanFilesTest {
             BlobEntry("s3://b/t/ducklake-ds/ducklake-part.parquet", old),
             BlobEntry("s3://b/t/ducklake-stray.parquet", old),
         )
-        val known = setOf("s3://b/t/ducklake-ds") // a known directory
+        val known = setOf("s3://b/t/ducklake-ds")
         assertThat(OrphanFiles.find(listed, known, now)).containsExactly("s3://b/t/ducklake-stray.parquet")
     }
 
@@ -129,22 +145,23 @@ internal class DuckLakeRemoveOrphanFilesTest {
         }
     }
 
-    // ---- orchestration: scope tiers from the named table's viewpoint ----
+    // ---- orchestration: bounded paging, namespaces, scope gates, race guard, cancellation ----
 
     @Test
-    fun tableScopeDefaultSweepsOnlyTheNamedTable() {
+    fun tableScopeDefaultSweepsOnlyTheNamedTableInsidePinnedReadSession() {
         val cat = catalog()
         val store = FakeBlobStore(
             listing = listOf(
-                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old), // referenced → keep
-                BlobEntry("s3://dl/data/sales/orders/ducklake-orphan.parquet", old), // orphan → delete
-                BlobEntry("s3://dl/data/sales/orders/data.parquet", old), // foreign → keep
+                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old),
+                BlobEntry("s3://dl/data/sales/orders/ducklake-orphan.parquet", old),
+                BlobEntry("s3://dl/data/sales/orders/data.parquet", old),
             ),
         )
         val res = ops(cat, store).execute(
             null, handle("sales", "orders"), "remove_orphan_files", mapOf("retention_threshold" to "7d"), null, emptyList(),
         )
-        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales/orders") // table dir only
+        assertThat(cat.readSessionCount).isEqualTo(2) // 1 pinned ownership scan + 1 fresh snapshot check
+        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales/orders")
         assertThat(store.deleteRequested).containsExactly("s3://dl/data/sales/orders/ducklake-orphan.parquet")
         assertThat(res.rows.single()).containsExactly("false", "7d", "1", "0")
     }
@@ -154,79 +171,241 @@ internal class DuckLakeRemoveOrphanFilesTest {
         val cat = catalog()
         val store = FakeBlobStore(
             listing = listOf(
-                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old), // referenced (orders) → keep
-                BlobEntry("s3://dl/data/sales/customers/ducklake-live-c.parquet", old), // referenced (customers) → keep
-                BlobEntry("s3://dl/data/sales/failed_create/ducklake-ghost.parquet", old), // failed CREATE residue → delete
+                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old),
+                BlobEntry("s3://dl/data/sales/customers/ducklake-live-c.parquet", old),
+                BlobEntry("s3://dl/data/sales/failed_create/ducklake-ghost.parquet", old),
             ),
         )
         val res = ops(cat, store).execute(
             null, handle("sales", "orders"), "remove_orphan_files",
             mapOf("scope" to "schema", "retention_threshold" to "7d"), null, emptyList(),
         )
-        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales") // schema dir
+        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales")
         assertThat(store.deleteRequested).containsExactly("s3://dl/data/sales/failed_create/ducklake-ghost.parquet")
         assertThat(res.rows.single()).containsExactly("false", "7d", "1", "0")
     }
 
     @Test
-    fun catalogScopeSweepsRootAndUnionsAllSchemas() {
-        val cat = catalog()
+    fun catalogScopePagesBothRetainedKindsDroppedTablesAndFullScheduledQueue() {
+        val droppedData = DucklakeRetainedFileReference(
+            900L,
+            DucklakeTableFilePathRef(98L, "archive", true, 99L, "dropped_orders", true, "ducklake-dropped-owned.parquet", true),
+        )
+        val retainedDelete = DucklakeRetainedFileReference(
+            500L,
+            DucklakeTableFilePathRef(10L, "sales", true, 20L, "orders", true, "ducklake-live-delete.puffin", true),
+        )
+        val droppedDelete = DucklakeRetainedFileReference(
+            501L,
+            DucklakeTableFilePathRef(98L, "archive", true, 99L, "dropped_orders", true, "ducklake-dropped-del.parquet", true),
+        )
+        val scheduled = listOf(
+            DucklakeScheduledFileReference(100L, "scheduled/ducklake-old-pending.parquet", true),
+            DucklakeScheduledFileReference(101L, "scheduled/ducklake-young-pending.parquet", true),
+            DucklakeScheduledFileReference(102L, "scheduled/ducklake-undated-pending.puffin", true),
+        )
+        val cat = catalog(
+            extraDataRefs = listOf(droppedData),
+            deleteRefs = listOf(retainedDelete, droppedDelete),
+            scheduledRefs = scheduled,
+        )
         val store = FakeBlobStore(
             listing = listOf(
-                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old), // referenced → keep
-                BlobEntry("s3://dl/data/analytics/events/ducklake-live-e.parquet", old), // referenced (other schema) → keep
-                BlobEntry("s3://dl/data/ghost_schema/ducklake-ghost.parquet", old), // dropped/failed residue → delete
+                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old),
+                BlobEntry("s3://dl/data/sales/orders/ducklake-live-delete.puffin", old),
+                BlobEntry("s3://dl/data/analytics/events/ducklake-live-e.parquet", old),
+                BlobEntry("s3://dl/data/archive/dropped_orders/ducklake-dropped-owned.parquet", old),
+                BlobEntry("s3://dl/data/archive/dropped_orders/ducklake-dropped-del.parquet", old),
+                BlobEntry("s3://dl/data/scheduled/ducklake-old-pending.parquet", old),
+                BlobEntry("s3://dl/data/scheduled/ducklake-young-pending.parquet", old),
+                BlobEntry("s3://dl/data/scheduled/ducklake-undated-pending.puffin", old),
+                BlobEntry("s3://dl/data/ghost_schema/ducklake-ghost.parquet", old),
+            ),
+        )
+        val props = mapOf(
+            "storage.warehouse" to "s3://dl/data",
+            DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "2",
+        )
+        val res = ops(cat, store, props).execute(
+            null, handle("sales", "orders"), "remove_orphan_files",
+            mapOf("scope" to "catalog", "retention_threshold" to "7d"), null, emptyList(),
+        )
+        assertThat(cat.dataPageCursors).containsExactly(null, 2L, 900L)
+        assertThat(cat.deletePageCursors).containsExactly(null, 501L)
+        assertThat(cat.scheduledPageCursors).containsExactly(null, scheduled[1])
+        assertThat(store.listedPrefixes).containsExactly("s3://dl/data")
+        assertThat(store.deleteRequested).containsExactly("s3://dl/data/ghost_schema/ducklake-ghost.parquet")
+        assertThat(res.rows.single()).containsExactly("false", "7d", "1", "0")
+    }
+
+    @Test
+    fun distinguishesGlobalRootNamespaceForScheduledFilesFromTableNamespaceForRetainedFiles() {
+        val cat = catalog(
+            scheduledRefs = listOf(DucklakeScheduledFileReference(1L, "ducklake-same-name.parquet", true)),
+        )
+        val store = FakeBlobStore(
+            listing = listOf(
+                BlobEntry("s3://dl/data/ducklake-same-name.parquet", old),
+                BlobEntry("s3://dl/data/sales/orders/ducklake-same-name.parquet", old),
+                BlobEntry("s3://dl/data/ducklake-live.parquet", old),
+                BlobEntry("s3://dl/data/sales/orders/ducklake-live.parquet", old),
             ),
         )
         val res = ops(cat, store).execute(
             null, handle("sales", "orders"), "remove_orphan_files",
             mapOf("scope" to "catalog", "retention_threshold" to "7d"), null, emptyList(),
         )
-        assertThat(store.listedPrefixes).containsExactly("s3://dl/data") // warehouse root
-        assertThat(store.deleteRequested).containsExactly("s3://dl/data/ghost_schema/ducklake-ghost.parquet")
-        assertThat(res.rows.single()).containsExactly("false", "7d", "1", "0")
+        assertThat(res.rows.single()).containsExactly("false", "7d", "2", "0")
+        assertThat(store.deleteRequested).containsExactlyInAnyOrder(
+            "s3://dl/data/sales/orders/ducklake-same-name.parquet",
+            "s3://dl/data/ducklake-live.parquet",
+        )
     }
 
     @Test
-    fun catalogScopeKeepsDroppedTableAndScheduledFiles() {
-        val dropped = DucklakeTableFilePathRef(
-            98L,
-            "archive",
-            true,
-            99L,
-            "dropped_orders",
-            true,
-            "ducklake-dropped-owned.parquet",
-            true,
-        )
-        val scheduled = DucklakeFilePathRef("scheduled/ducklake-pending.parquet", true)
-        val cat = catalog(extraTableRefs = listOf(dropped), scheduledRefs = listOf(scheduled))
+    fun raceControlBlocksLiveDeletionWhenSnapshotAdvancesDuringStorageEnumeration() {
+        val cat = catalog()
+        // Simulates a concurrent add_files commit claiming an aged file while storage is being listed.
         val store = FakeBlobStore(
-            listing = listOf(
-                BlobEntry("s3://dl/data/archive/dropped_orders/ducklake-dropped-owned.parquet", old),
-                BlobEntry("s3://dl/data/scheduled/ducklake-pending.parquet", old),
-                BlobEntry("s3://dl/data/failed/ducklake-orphan.parquet", old),
+            listing = listOf(BlobEntry("s3://dl/data/sales/orders/ducklake-imported-aged.parquet", old)),
+            onVisit = { cat.advanceSnapshot() },
+        )
+
+        assertThatThrownBy {
+            ops(cat, store).execute(
+                null, handle("sales", "orders"), "remove_orphan_files",
+                mapOf("retention_threshold" to "7d"), null, emptyList(),
+            )
+        }.isInstanceOf(DorisConnectorException::class.java)
+            .hasMessageContaining("snapshot advanced")
+        assertThat(store.deleteRequested).isEmpty()
+    }
+
+    @Test
+    fun refusesSchemaIdTableIdAndExternalRootScopeMismatches() {
+        val cat = catalog()
+        val store = FakeBlobStore(listOf(BlobEntry("s3://dl/data/sales/orders/ducklake-orphan.parquet", old)))
+
+        val wrongSchemaId = DuckLakeTableHandle("sales", "orders", schemaId = 999L, tableId = 20L, snapshotId = 5L)
+        assertThatThrownBy {
+            ops(cat, store).execute(null, wrongSchemaId, "remove_orphan_files", emptyMap(), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("schema 'sales' id mismatch")
+
+        val wrongTableId = DuckLakeTableHandle("sales", "orders", schemaId = 10L, tableId = 999L, snapshotId = 5L)
+        assertThatThrownBy {
+            ops(cat, store).execute(null, wrongTableId, "remove_orphan_files", emptyMap(), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("identity mismatch")
+
+        val escapedTable = FakeCatalog(
+            schemas = mapOf("sales" to sch(10L, "sales")),
+            tablesBySchemaId = mapOf(
+                10L to listOf(
+                    DucklakeTable(20L, UUID.randomUUID(), 1L, null, 10L, "orders", "s3://other-bucket/ext", pathIsRelative = false),
+                ),
             ),
+            dataPath = "s3://dl/data",
+        )
+        assertThatThrownBy {
+            ops(escapedTable, store).execute(null, handle("sales", "orders"), "remove_orphan_files", emptyMap(), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("outside catalog root")
+        assertThat(store.listedPrefixes).isEmpty()
+        assertThat(store.deleteRequested).isEmpty()
+    }
+
+    @Test
+    fun failsClosedBeforeDeletionWhenSqlRootOrFsBudgetsAreExceeded() {
+        val cat = catalog(
+            scheduledRefs = listOf(DucklakeScheduledFileReference(1L, "scheduled/ducklake-p.parquet", true)),
+        )
+        val listing = listOf(
+            BlobEntry("s3://dl/data/sales/orders/ducklake-orphan-1.parquet", old),
+            BlobEntry("s3://dl/data/sales/orders/ducklake-orphan-2.parquet", old),
+            BlobEntry("s3://dl/data/sales/orders/ducklake-orphan-3.parquet", old),
         )
 
-        ops(cat, store).execute(
-            null, handle("sales", "orders"), "remove_orphan_files",
-            mapOf("scope" to "catalog", "retention_threshold" to "7d"), null, emptyList(),
-        )
+        // Root path itself is accounted in byte budget before any listing/deletion.
+        val rootByteStore = FakeBlobStore(listing = listing)
+        assertThatThrownBy {
+            ops(
+                cat, rootByteStore,
+                mapOf(
+                    "storage.warehouse" to "s3://dl/data",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_MAX_TRAVERSED_BYTES to "10",
+                ),
+            ).execute(null, handle("sales", "orders"), "remove_orphan_files", mapOf("scope" to "catalog"), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java)
+            .hasMessageContaining("catalog root path")
+            .hasMessageContaining("traversed byte budget")
+        assertThat(rootByteStore.listedPrefixes).isEmpty()
+        assertThat(rootByteStore.deleteRequested).isEmpty()
 
-        assertThat(store.deleteRequested).containsExactly("s3://dl/data/failed/ducklake-orphan.parquet")
+        // 1 scope entry + 3 data refs + 1 scheduled ref = 5 SQL entries; budget=6 trips on 2nd FS entry.
+        val fsLimitedStore = FakeBlobStore(listing = listing)
+        assertThatThrownBy {
+            ops(
+                cat, fsLimitedStore,
+                mapOf(
+                    "storage.warehouse" to "s3://dl/data",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_MAX_TRAVERSED_ENTRIES to "6",
+                ),
+            ).execute(null, handle("sales", "orders"), "remove_orphan_files", mapOf("scope" to "catalog"), null, emptyList())
+        }.isInstanceOf(DorisConnectorException::class.java)
+            .hasMessageContaining("storage listing")
+            .hasMessageContaining("traversed entry budget")
+        assertThat(fsLimitedStore.visitedCount).isEqualTo(2)
+        assertThat(fsLimitedStore.deleteRequested).isEmpty()
+    }
+
+    @Test
+    fun honorsCancellationDuringStorageListingAndBetweenDeleteChunks() {
+        val cat = catalog()
+        val cancelled = AtomicBoolean(false)
+        val listing = listOf(
+            BlobEntry("s3://dl/data/sales/orders/ducklake-orphan-1.parquet", old),
+            BlobEntry("s3://dl/data/sales/orders/ducklake-orphan-2.parquet", old),
+        )
+        val listCancelStore = FakeBlobStore(listing = listing, onVisit = { cancelled.set(true) })
+        assertThatThrownBy {
+            ops(cat, listCancelStore, isCancelled = cancelled::get).execute(
+                null, handle("sales", "orders"), "remove_orphan_files", emptyMap(), null, emptyList(),
+            )
+        }.isInstanceOf(CancellationException::class.java)
+        assertThat(listCancelStore.deleteRequested).isEmpty()
+
+        cancelled.set(false)
+        val deleteCancelStore = FakeBlobStore(listing = listing, onDelete = { cancelled.set(true) })
+        assertThatThrownBy {
+            ops(
+                cat, deleteCancelStore,
+                properties = mapOf(
+                    "storage.warehouse" to "s3://dl/data",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "1",
+                ),
+                isCancelled = cancelled::get,
+            ).execute(null, handle("sales", "orders"), "remove_orphan_files", emptyMap(), null, emptyList())
+        }.isInstanceOf(CancellationException::class.java)
+        assertThat(deleteCancelStore.deleteRequested).containsExactly("s3://dl/data/sales/orders/ducklake-orphan-1.parquet")
     }
 
     @Test
     fun mixedOwnerPathsAndAllScopesUseAuthoritativeAliasRoot() {
         val extra = listOf(
-            DucklakeTableFilePathRef(98L, "s3n://dl/data/sales/", false, 99L, "orders", true, "ducklake-dropped.parquet", true),
-            DucklakeTableFilePathRef(10L, "sales", true, 20L, "orders", true, "s3n://dl/data/sales/orders/ducklake-absolute.db", false),
-            DucklakeTableFilePathRef(10L, "sales", true, 20L, "s3a://dl/data/sales/orders", false, "ducklake-directory/", true),
+            DucklakeRetainedFileReference(
+                901L,
+                DucklakeTableFilePathRef(98L, "s3n://dl/data/sales/", false, 99L, "orders", true, "ducklake-dropped.parquet", true),
+            ),
+            DucklakeRetainedFileReference(
+                902L,
+                DucklakeTableFilePathRef(10L, "sales", true, 20L, "orders", true, "s3n://dl/data/sales/orders/ducklake-absolute.db", false),
+            ),
+            DucklakeRetainedFileReference(
+                903L,
+                DucklakeTableFilePathRef(10L, "sales", true, 20L, "s3a://dl/data/sales/orders", false, "ducklake-directory/", true),
+            ),
         )
         val scheduled = listOf(
-            DucklakeFilePathRef("sales/orders/ducklake-relative-scheduled.puffin", true),
-            DucklakeFilePathRef("s3n://dl/data/sales/orders/ducklake-absolute-scheduled.parquet", false),
+            DucklakeScheduledFileReference(201L, "sales/orders/ducklake-relative-scheduled.puffin", true),
+            DucklakeScheduledFileReference(202L, "s3n://dl/data/sales/orders/ducklake-absolute-scheduled.parquet", false),
         )
         val live = listOf(
             "ducklake-live.parquet", "ducklake-dropped.parquet", "ducklake-absolute.db",
@@ -236,7 +415,7 @@ internal class DuckLakeRemoveOrphanFilesTest {
         for (scheme in listOf("s3", "s3a", "s3n")) {
             for (scope in listOf("table", "schema", "catalog")) {
                 for (dryRun in listOf(false, true)) {
-                    val cat = catalog(extra, scheduled, "$scheme://dl/data")
+                    val cat = catalog(extraDataRefs = extra, scheduledRefs = scheduled, dataPath = "$scheme://dl/data")
                     val store = FakeBlobStore(live + BlobEntry(orphan, old) + BlobEntry("s3://dl/data/sales/orders/data.parquet", old))
                     val procedure = DuckLakeProcedureOps(cat, mapOf("storage.warehouse" to "s3://wrong-bucket/wrong-root")) { store }
                     val result = procedure.execute(
@@ -259,7 +438,7 @@ internal class DuckLakeRemoveOrphanFilesTest {
             null, handle("sales", "orders"), "remove_orphan_files",
             mapOf("scope" to "database"), null, emptyList(),
         )
-        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales") // schema dir
+        assertThat(store.listedPrefixes).containsExactly("s3://dl/data/sales")
     }
 
     @Test
@@ -278,7 +457,9 @@ internal class DuckLakeRemoveOrphanFilesTest {
     fun retentionBelowFloorIsRejectedBeforeListing() {
         val store = FakeBlobStore()
         assertThatThrownBy {
-            ops(catalog(), store).execute(null, handle("sales", "orders"), "remove_orphan_files", mapOf("retention_threshold" to "1h"), null, emptyList())
+            ops(catalog(), store).execute(
+                null, handle("sales", "orders"), "remove_orphan_files", mapOf("retention_threshold" to "1h"), null, emptyList(),
+            )
         }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("below the minimum")
         assertThat(store.listedPrefixes).isEmpty()
     }
@@ -286,18 +467,20 @@ internal class DuckLakeRemoveOrphanFilesTest {
     @Test
     fun invalidScopeIsRejected() {
         assertThatThrownBy {
-            ops(catalog(), FakeBlobStore()).execute(null, handle("sales", "orders"), "remove_orphan_files", mapOf("scope" to "cluster"), null, emptyList())
+            ops(catalog(), FakeBlobStore()).execute(
+                null, handle("sales", "orders"), "remove_orphan_files", mapOf("scope" to "cluster"), null, emptyList(),
+            )
         }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("Invalid scope")
     }
 
     @Test
     fun rejectsPartitionClause() {
         assertThatThrownBy {
-            ops(catalog(), FakeBlobStore()).execute(null, handle("sales", "orders"), "remove_orphan_files", emptyMap(), null, listOf("p1"))
+            ops(catalog(), FakeBlobStore()).execute(
+                null, handle("sales", "orders"), "remove_orphan_files", emptyMap(), null, listOf("p1"),
+            )
         }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("PARTITION")
     }
-
-    // ---- S3 dir-prefix normalization ----
 
     @Test
     fun dirUriAddsADirectoryBoundaryWithoutChangingTheRawKey() {
@@ -308,16 +491,20 @@ internal class DuckLakeRemoveOrphanFilesTest {
 
     // ---- fixtures ----
 
-    private fun ops(cat: FakeCatalog, store: FakeBlobStore) =
-        DuckLakeProcedureOps(cat, mapOf("storage.warehouse" to "s3://dl/data")) { store }
+    private fun ops(
+        cat: FakeCatalog,
+        store: FakeBlobStore,
+        properties: Map<String, String> = mapOf("storage.warehouse" to "s3://dl/data"),
+        isCancelled: () -> Boolean = { false },
+    ) = DuckLakeProcedureOps(cat, properties, isCancelled) { store }
 
     private fun handle(db: String, table: String) =
         DuckLakeTableHandle(db, table, schemaId = if (db == "sales") 10L else 11L, tableId = 20L, snapshotId = 5L)
 
-    /** Two schemas (sales: orders+customers, analytics: events), each table with one referenced file. */
     private fun catalog(
-        extraTableRefs: List<DucklakeTableFilePathRef> = emptyList(),
-        scheduledRefs: List<DucklakeFilePathRef> = emptyList(),
+        extraDataRefs: List<DucklakeRetainedFileReference> = emptyList(),
+        deleteRefs: List<DucklakeRetainedFileReference> = emptyList(),
+        scheduledRefs: List<DucklakeScheduledFileReference> = emptyList(),
         dataPath: String = "s3://dl/data",
     ) = FakeCatalog(
         schemas = mapOf(
@@ -328,12 +515,18 @@ internal class DuckLakeRemoveOrphanFilesTest {
             10L to listOf(tbl(20L, 10L, "orders"), tbl(21L, 10L, "customers")),
             11L to listOf(tbl(30L, 11L, "events")),
         ),
-        refsByTableId = mapOf(
-            20L to listOf(DucklakeFilePathRef("ducklake-live.parquet", true)),
-            21L to listOf(DucklakeFilePathRef("ducklake-live-c.parquet", true)),
-            30L to listOf(DucklakeFilePathRef("ducklake-live-e.parquet", true)),
-        ),
-        extraTableRefs = extraTableRefs,
+        dataRefs = listOf(
+            DucklakeRetainedFileReference(
+                1L, DucklakeTableFilePathRef(10L, "sales", true, 20L, "orders", true, "ducklake-live.parquet", true),
+            ),
+            DucklakeRetainedFileReference(
+                2L, DucklakeTableFilePathRef(10L, "sales", true, 21L, "customers", true, "ducklake-live-c.parquet", true),
+            ),
+            DucklakeRetainedFileReference(
+                3L, DucklakeTableFilePathRef(11L, "analytics", true, 30L, "events", true, "ducklake-live-e.parquet", true),
+            ),
+        ) + extraDataRefs,
+        deleteRefs = deleteRefs,
         scheduledRefs = scheduledRefs,
         dataPath = dataPath,
     )
@@ -341,58 +534,132 @@ internal class DuckLakeRemoveOrphanFilesTest {
     private fun sch(id: Long, name: String) = DucklakeSchema(id, UUID.randomUUID(), 1L, null, name, name, pathIsRelative = true)
     private fun tbl(id: Long, schemaId: Long, name: String) = DucklakeTable(id, UUID.randomUUID(), 1L, null, schemaId, name, name, pathIsRelative = true)
 
-    private class FakeBlobStore(private val listing: List<BlobEntry> = emptyList()) : WarehouseBlobStore {
+    private class FakeBlobStore(
+        private val listing: List<BlobEntry> = emptyList(),
+        private val onVisit: () -> Unit = {},
+        private val onDelete: () -> Unit = {},
+    ) : WarehouseBlobStore {
         val deleteRequested = mutableListOf<String>()
         val listedPrefixes = mutableListOf<String>()
+        var visitedCount = 0
+
         override fun delete(uris: Collection<String>): BlobDeleteResult {
             deleteRequested.addAll(uris)
+            onDelete()
             return BlobDeleteResult(uris.toSet(), emptyMap())
         }
-        override fun list(prefixUri: String): List<BlobEntry> {
+
+        override fun visit(
+            prefixUri: String,
+            onRawEntry: (rawUri: String) -> Unit,
+            onEntry: (BlobEntry) -> Unit,
+        ) {
             listedPrefixes.add(prefixUri)
-            // Return only entries under this directory prefix, rendered as s3:// like a real listing.
-            // Do not reuse the selection's comparison helper here; the listing must stay an independent oracle.
             val (bucket, key) = S3WarehouseBlobStore.parseS3Uri(prefixUri)
             val dir = "s3://$bucket/" + if (key.endsWith('/')) key else "$key/"
-            return listing.filter { it.uri.startsWith(dir) }
+            for (entry in listing) {
+                if (entry.uri.startsWith(dir)) {
+                    visitedCount++
+                    onRawEntry(entry.uri)
+                    onEntry(entry)
+                    onVisit()
+                }
+            }
+        }
+
+        override fun list(prefixUri: String): List<BlobEntry> {
+            val out = mutableListOf<BlobEntry>()
+            visit(prefixUri, onEntry = out::add)
+            return out
         }
     }
 
     private class FakeCatalog(
         private val schemas: Map<String, DucklakeSchema> = emptyMap(),
         private val tablesBySchemaId: Map<Long, List<DucklakeTable>> = emptyMap(),
-        private val refsByTableId: Map<Long, List<DucklakeFilePathRef>> = emptyMap(),
-        private val extraTableRefs: List<DucklakeTableFilePathRef> = emptyList(),
-        private val scheduledRefs: List<DucklakeFilePathRef> = emptyList(),
+        private val dataRefs: List<DucklakeRetainedFileReference> = emptyList(),
+        private val deleteRefs: List<DucklakeRetainedFileReference> = emptyList(),
+        private val scheduledRefs: List<DucklakeScheduledFileReference> = emptyList(),
         private val dataPath: String = "s3://dl/data",
     ) : DucklakeCatalog by throwingDelegate() {
 
-        override fun getDataPath(): String = dataPath
-        override fun getSchema(schemaName: String, snapshotId: Long): DucklakeSchema? = schemas[schemaName]
-        override fun getTable(schemaName: String, tableName: String, snapshotId: Long): DucklakeTable? =
-            tablesBySchemaId[schemas[schemaName]?.schemaId]?.firstOrNull { it.tableName == tableName }
-        override fun listSchemas(snapshotId: Long): List<DucklakeSchema> = schemas.values.toList()
-        override fun listTables(schemaId: Long, snapshotId: Long): List<DucklakeTable> = tablesBySchemaId[schemaId].orEmpty()
-        override fun listReferencedFilePaths(tableId: Long): List<DucklakeFilePathRef> = refsByTableId[tableId].orEmpty()
-        override fun listAllReferencedFiles(): DucklakeReferencedFiles {
-            val tableRefs = tablesBySchemaId.flatMap { (schemaId, tables) ->
-                val schema = schemas.values.first { it.schemaId == schemaId }
-                tables.flatMap { table ->
-                    refsByTableId[table.tableId].orEmpty().map { ref ->
-                        DucklakeTableFilePathRef(
-                            schemaId,
-                            schema.path,
-                            schema.pathIsRelative,
-                            table.tableId,
-                            table.path,
-                            table.pathIsRelative,
-                            ref.path,
-                            ref.pathIsRelative,
-                        )
-                    }
+        var readSessionCount = 0
+        val dataPageCursors = mutableListOf<Long?>()
+        val deletePageCursors = mutableListOf<Long?>()
+        val scheduledPageCursors = mutableListOf<DucklakeScheduledFileReference?>()
+        private var snapshotId = 5L
+        private var inReadSession = false
+
+        fun advanceSnapshot() {
+            snapshotId++
+        }
+
+        override fun <T> readSession(action: Supplier<T>): T {
+            check(!inReadSession) { "Nested readSession not expected" }
+            readSessionCount++
+            inReadSession = true
+            return try {
+                action.get()
+            } finally {
+                inReadSession = false
+            }
+        }
+
+        override val currentSnapshotId: Long
+            get() {
+                check(inReadSession) { "currentSnapshotId must run inside a pinned readSession" }
+                return snapshotId
+            }
+
+        override fun getCleanupDataPath(): String {
+            check(inReadSession) { "getCleanupDataPath must run inside a pinned readSession" }
+            return dataPath
+        }
+
+        override fun getSchema(schemaName: String, snapshotId: Long): DucklakeSchema? {
+            check(inReadSession) { "getSchema must run inside a pinned readSession" }
+            return schemas[schemaName]
+        }
+
+        override fun getTable(schemaName: String, tableName: String, snapshotId: Long): DucklakeTable? {
+            check(inReadSession) { "getTable must run inside a pinned readSession" }
+            return tablesBySchemaId[schemas[schemaName]?.schemaId]?.firstOrNull { it.tableName == tableName }
+        }
+
+        override fun listRetainedFileReferencePage(
+            kind: DucklakeFileKind,
+            afterFileId: Long?,
+            limit: Int,
+        ): List<DucklakeRetainedFileReference> {
+            check(inReadSession) { "listRetainedFileReferencePage must run inside a pinned readSession" }
+            require(limit in 1..1024) { "limit out of bounds: $limit" }
+            val source = when (kind) {
+                DucklakeFileKind.DATA -> {
+                    dataPageCursors.add(afterFileId)
+                    dataRefs
+                }
+                DucklakeFileKind.DELETE -> {
+                    deletePageCursors.add(afterFileId)
+                    deleteRefs
                 }
             }
-            return DucklakeReferencedFiles(tableRefs + extraTableRefs, scheduledRefs)
+            val sorted = source.sortedBy { it.fileId }
+            val filtered = if (afterFileId == null) sorted else sorted.filter { it.fileId > afterFileId }
+            return filtered.take(limit)
+        }
+
+        override fun listScheduledFileReferencePage(
+            after: DucklakeScheduledFileReference?,
+            limit: Int,
+        ): List<DucklakeScheduledFileReference> {
+            check(inReadSession) { "listScheduledFileReferencePage must run inside a pinned readSession" }
+            require(limit in 1..1024) { "limit out of bounds: $limit" }
+            scheduledPageCursors.add(after)
+            val sorted = scheduledRefs.sortedWith(
+                compareBy<DucklakeScheduledFileReference>({ it.dataFileId }, { it.path }, { it.pathIsRelative }),
+            )
+            val startIndex = if (after == null) 0 else sorted.indexOf(after) + 1
+            return sorted.drop(startIndex).take(limit)
         }
 
         companion object {

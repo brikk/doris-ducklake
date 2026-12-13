@@ -95,11 +95,33 @@ codepoint collation (F06).
   result row. ALTER on one table is not catalog-wide authority (F02).
 - `expire_snapshots` commits before cleanup runs; a cleanup failure must not be retried as
   another expiry. The error says to resume with `cleanUpExpiredObjects`.
-- `remove_orphan_files` deletes only `ducklake-*.{parquet,puffin,db}` objects that no
-  catalog row references, are not inside a referenced directory, and are older than the
-  retention floor. Known paths are compared by scheme-independent identity with no key
-  normalization; repeated-slash and dot-segment keys are refused because the S3 SDK
-  rewrites them. Retention is a grace period, not a reader lease (N10).
+- `cleanup_old_files` plans all eligible scheduled pages via `listScheduledFilePage`,
+  scans retained DATA and DELETE references once, and scans protected (young/equal/future/undated)
+  scheduled references via `listProtectedScheduledFileReferencePage` inside one pinned
+  `readSession` under hard SQL page (`1..1024`) and aggregate entry/byte budgets before any
+  deletion. Before live effects it verifies `currentSnapshotId` has not advanced and cancels
+  exact retained-owned obsolete schedule tuples via `removeSelectedScheduledFiles` (never in
+  dry runs; distinct from path-overlap and young/undated-scheduled deferred entries, which
+  stay untouched and unacknowledged), then deletes eligible blobs and acknowledges exact
+  succeeded tuples in bounded chunks outside the read session. Failed deletes keep their
+  schedule rows for retry.
+- `remove_orphan_files` pages both retained kinds (DATA and DELETE, resolved in table
+  namespaces) and the complete scheduled queue (`listScheduledFileReferencePage`, including
+  young and undated rows, resolved in the global catalog root namespace) inside one pinned
+  `readSession`, validates `schemaId`/`tableId`/root scope containment, then streams
+  `ListObjectsV2` pages charging every raw entry and directory marker before filtering.
+  It deletes only `ducklake-*.{parquet,puffin,db}` objects with no `.lance` ancestor
+  directory on the actual object path (never matching S3 bucket names), that no catalog row
+  references, are not inside a referenced directory, and are older than the retention floor.
+  Known paths are compared by scheme-independent identity with no key normalization;
+  repeated-slash and dot-segment keys are refused because the S3 SDK rewrites them.
+- Both `cleanup_old_files` and `remove_orphan_files` re-check `currentSnapshotId` in a fresh
+  read session before live storage/queue effects to block committed concurrent imports (such
+  as `add_files` of already-aged files) during scanning, honor thread/driver cancellation
+  without swallowing `InterruptedException`, and fail closed on malformed or exceeded
+  budgets before deletion. **Residual restriction (N10):** a snapshot check is not a
+  reader/writer lease; an external writer committing after the snapshot re-check or holding
+  unregistered aged objects still requires administrative coordination.
 - The Postgres JDBC driver is registered once on the shared plugin classloader and never
   deregistered on catalog close; doing so breaks every other DuckLake catalog (N06).
 - The INSERT commit is never retried and its files are never deleted on failure: the

@@ -5,8 +5,10 @@ import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TestingDucklakePostgreSqlCatalogServer
 import io.minio.MakeBucketArgs
+import io.minio.PutObjectArgs
 import io.minio.StatObjectArgs
 import io.minio.errors.ErrorResponseException
+import java.io.ByteArrayInputStream
 import org.apache.doris.connector.spi.DorisConnectorException
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -68,12 +70,25 @@ internal class DuckLakeOrphanStorageTest {
                 val props = storage.properties + mapOf(
                     "storage.warehouse" to "s3://wrong-bucket/wrong-fallback",
                     "maintenance.min-retention" to "1s",
+                    DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_SQL_PAGE_SIZE to "2",
                 )
                 assertThat(catalog.getDataPath()).isEqualTo(root)
                 assertThat(catalog.getTable("main", "retired", catalog.currentSnapshotId)).isNull()
+                assertThat(catalog.listScheduledFileReferencePage(null, 100).map { it.path }).contains(
+                    "scheduled/ducklake-young-queued.parquet",
+                    "scheduled/ducklake-undated-queued.puffin",
+                )
                 val handle = DuckLakeConnectorMetadata(catalog).getTableHandle(null, "main", "live").orElseThrow()
                 val ops = DuckLakeProcedureOps(catalog, props)
                 val arguments = mapOf("scope" to "catalog", "retention_threshold" to "1s")
+                val tightBudgetOps = DuckLakeProcedureOps(
+                    catalog,
+                    props + (DuckLakeConnectorProperties.MAINTENANCE_CLEANUP_MAX_TRAVERSED_ENTRIES to "4"),
+                )
+                assertThatThrownBy {
+                    tightBudgetOps.execute(null, handle, "remove_orphan_files", arguments, null, emptyList())
+                }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("traversed entry budget")
+                assertObjects(fixture.contents)
                 val dry = ops.execute(null, handle, "remove_orphan_files", arguments + ("dry_run" to "true"), null, emptyList())
                 assertThat(dry.rows.single()).containsExactly("true", "1s", fixture.orphans.size.toString(), "0")
                 assertObjects(fixture.contents)
@@ -115,6 +130,40 @@ internal class DuckLakeOrphanStorageTest {
         assertObjects(contents)
     }
 
+    @Test
+    fun multiPageS3ListingTraversesOverOneThousandObjectsAndChargesRawEntries() {
+        val bucket = "f01-" + UUID.randomUUID().toString().replace("-", "")
+        storage.client.makeBucket(MakeBucketArgs.builder().bucket(bucket).build())
+        val total = 1_005
+        val payload = byteArrayOf(1)
+        for (i in 0 until total) {
+            storage.client.putObject(
+                PutObjectArgs.builder()
+                    .bucket(bucket)
+                    .`object`("paged/ducklake-%04d.parquet".format(i))
+                    .stream(ByteArrayInputStream(payload), 1L, -1L)
+                    .build(),
+            )
+        }
+        val store = S3WarehouseBlobStore.fromProperties(storage.properties)
+        val raw = mutableListOf<String>()
+        val seen = mutableListOf<BlobEntry>()
+        store.visit("s3://$bucket/paged", onRawEntry = raw::add, onEntry = seen::add)
+        assertThat(raw).hasSize(total)
+        assertThat(seen).hasSize(total)
+        assertThat(seen.first().uri).isEqualTo("s3://$bucket/paged/ducklake-0000.parquet")
+        assertThat(seen.last().uri).isEqualTo("s3://$bucket/paged/ducklake-1004.parquet")
+
+        val tight = DuckLakeCleanupBudget(maxTraversedEntries = 500).newTracker("remove_orphan_files")
+        assertThatThrownBy {
+            store.visit(
+                "s3://$bucket/paged",
+                onRawEntry = { uri -> tight.recordEntry("storage listing", uri) },
+                onEntry = {},
+            )
+        }.isInstanceOf(DorisConnectorException::class.java).hasMessageContaining("traversed entry budget")
+    }
+
     private fun seed(scheme: String): DuckLakeTestCatalogBootstrap.IsolatedCatalog {
         val token = "f01_${scheme}_" + UUID.randomUUID().toString().replace("-", "")
         check(!Files.exists(Path.of("build", "test-data", "doris-$token")))
@@ -152,13 +201,22 @@ internal class DuckLakeOrphanStorageTest {
             update(connection, "UPDATE ducklake_data_file SET path=?,path_is_relative=false WHERE table_id IN " +
                 "(SELECT table_id FROM ducklake_table WHERE table_name='absolute_path')",
                 root.replaceBefore("://", "s3a") + "absolute/ducklake-file.parquet")
-            val scheduled = rawKnownKeys + listOf("scheduled/ducklake-relative.puffin", "scheduled/ducklake-absolute.puffin")
+            val scheduled = rawKnownKeys + listOf(
+                "scheduled/ducklake-relative.puffin",
+                "scheduled/ducklake-absolute.puffin",
+            )
             for ((index, key) in scheduled.withIndex()) {
                 val absolute = index == scheduled.lastIndex
                 update(connection, "INSERT INTO ducklake_files_scheduled_for_deletion " +
                     "(data_file_id,path,path_is_relative,schedule_start) VALUES (?,?,?,now()-interval '1 hour')",
                     900000L + index, if (absolute) root.replaceBefore("://", "s3n") + key else key, !absolute)
             }
+            update(connection, "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                "(data_file_id,path,path_is_relative,schedule_start) VALUES (?,?,?,now()+interval '1 day')",
+                900100L, "scheduled/ducklake-young-queued.parquet", true)
+            update(connection, "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                "(data_file_id,path,path_is_relative,schedule_start) VALUES (?,?,?,NULL)",
+                900101L, "scheduled/ducklake-undated-queued.puffin", true)
         }
     }
 

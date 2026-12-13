@@ -80,9 +80,9 @@ formats are a feasibility question under Research, not a planned phase.
   1.0 deletion-vector expectations; custom metadata-schema context in the replay adapter.
   The 159 retained failures are classified in
   [archive/VALIDATION-CORPUS-BASELINE-2026-11-04.md](archive/VALIDATION-CORPUS-BASELINE-2026-11-04.md).
-- [ ] **M13–M17** Narrow exception-to-skip classification; fail explicit runs with missing
-  prerequisites or zero mirrors; forward endpoint settings to forked JVMs; preserve
-  literals and quoted names in rewrites; context-correct escaping.
+- [ ] **M13/M15–M17** Narrow exception-to-skip classification; forward endpoint settings to
+  forked JVMs; preserve literals and quoted names in rewrites; context-correct escaping.
+  (M14 fail-loud prerequisites and positive mirror thresholds are closed.)
 - [ ] **N03/N05/N18/N20/N21** Scan-level format and thrift ownership regressions;
   multi-file fixtures; an FE-like isolated-classloader test of the assembled zip; CI.
 - [ ] **N06** JDBC deregistration on plugin unload (not catalog close).

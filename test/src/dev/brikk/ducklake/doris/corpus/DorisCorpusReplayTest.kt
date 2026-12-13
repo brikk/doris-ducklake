@@ -8,7 +8,6 @@ import dev.brikk.ducklake.corpus.CorpusReport
 import dev.brikk.ducklake.corpus.CorpusRunner
 import dev.brikk.ducklake.corpus.FileResult
 
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
@@ -17,8 +16,8 @@ import org.assertj.core.api.Assertions.assertThat
 
 /**
  * Replays the upstream DuckLake corpus with Doris mirroring the lake reads against
- * the DuckDB oracle. Driven by the `corpusReplayTest` gradle task; every
- * precondition is assume-gated, so a plain `test` run never fails on them:
+ * the DuckDB oracle. Driven by the explicit `corpusReplayTest` gradle task (excluded
+ * from `test`); missing prerequisites fail loudly rather than assumption-skipping:
  * a live compose cluster (`compose/smoke.sh --up-only`), `java.io.tmpdir` inside
  * the compose bind-mount so the containerized BE sees the oracle's files at the
  * same absolute paths, installable duckdb `ducklake`/`postgres` extensions, and an
@@ -112,10 +111,18 @@ internal class DorisCorpusReplayTest {
                     }
                 }
             }.isSuccess
-        assumeTrue(ducklakeOk, "ducklake/postgres duckdb extensions not installable (network?)")
-        assumeTrue(Files.isDirectory(corpusRoot), "corpus submodule not initialized at $corpusRoot")
-        assumeTrue(feAlive(), "no live Doris FE at 127.0.0.1:9030 — run compose/smoke.sh --up-only")
-        assumeTrue(pgAlive(), "substrate PostgreSQL not host-mapped at localhost:9432 — is the compose up?")
+        assertThat(ducklakeOk)
+            .withFailMessage("ducklake/postgres duckdb extensions not installable (network?)")
+            .isTrue()
+        assertThat(Files.isDirectory(corpusRoot))
+            .withFailMessage("corpus submodule not initialized at $corpusRoot")
+            .isTrue()
+        assertThat(feAlive())
+            .withFailMessage("no live Doris FE at ${System.getProperty("doris.corpus.fe.url", "jdbc:mysql://127.0.0.1:9030/?user=root")} — run compose/smoke.sh --up-only")
+            .isTrue()
+        assertThat(pgAlive())
+            .withFailMessage("substrate PostgreSQL not reachable at ${System.getProperty("doris.corpus.pg.host.url", "jdbc:postgresql://localhost:9432/ducklake")} — is the compose up?")
+            .isTrue()
         // Deliberately no sweep of leftover corpus_doris_* databases: a matching name
         // may belong to a concurrent run, and DorisReplayEngine.close() only reclaims
         // what it created itself.
@@ -140,10 +147,11 @@ internal class DorisCorpusReplayTest {
     @Test
     fun corpusLakeReadsMirrorThroughDoris() {
         val discovery = CorpusRunner(corpusRoot, skipList)
-        val dirsProp = System.getProperty("ducklake.corpus.dirs", "general,catalog,time_travel,view")
+        val filesProp = System.getProperty("ducklake.corpus.files")
+        val dirsProp = System.getProperty("ducklake.corpus.dirs", DorisCorpusConformance.DEFAULT_DIRS)
         val files =
-            if (System.getProperty("ducklake.corpus.files") != null) {
-                val selected = Files.readAllLines(Path.of(System.getProperty("ducklake.corpus.files")))
+            if (filesProp != null) {
+                val selected = Files.readAllLines(Path.of(filesProp))
                 require(selected.isNotEmpty() && selected.distinct().size == selected.size) { "Empty/duplicate corpus selection" }
                 selected.map { name -> corpusRoot.resolve(name).normalize().also {
                     require(!Path.of(name).isAbsolute && it.startsWith(corpusRoot.normalize()) && Files.isRegularFile(it)) {
@@ -181,12 +189,7 @@ internal class DorisCorpusReplayTest {
         val report = CorpusReport(results)
         println(report.summary(maxFailures = MAX_FAILURES_SHOWN))
 
-        assertThat(report.failures)
-            .withFailMessage { "doris corpus-mirror failures:\n" + report.summary(maxFailures = MAX_FAILURES_SHOWN) }
-            .isEmpty()
-        assertThat(report.crashes)
-            .withFailMessage { "harness crashes:\n" + report.summary(maxFailures = MAX_FAILURES_SHOWN) }
-            .isEmpty()
+        DorisCorpusConformance.assertConforming(report, filesProp, dirsProp, MAX_FAILURES_SHOWN)
     }
 
     companion object {

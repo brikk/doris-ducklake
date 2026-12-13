@@ -1,7 +1,13 @@
 """Cluster-free guards for the isolated full-corpus controller."""
 import unittest
 
-from corpus_acceptance import gradle_init, replay_measurements, selected_hashes
+from corpus_acceptance import (
+    FULL_CORPUS_MIN_MIRROR_PASSES,
+    SELECTED_CORPUS_MIN_MIRROR_PASSES,
+    gradle_init,
+    replay_measurements,
+    selected_hashes,
+)
 
 
 def suite(summary, skipped=0, failures=0):
@@ -9,8 +15,8 @@ def suite(summary, skipped=0, failures=0):
             '<system-out><![CDATA[' + summary + ']]></system-out></testsuite>')
 
 
-SUMMARY = ("corpus replay: 475 files\n  ran 400 (records: 100 passed, 2 failed, 7 skipped)\n"
-           "  mirrors: 12 attempted, 10 passed, 2 failed, 40 skipped\n")
+SUMMARY = ("corpus replay: 475 files\n  ran 400 (records: 2000 passed, 2 failed, 7 skipped)\n"
+           "  mirrors: 120 attempted, 100 passed, 2 failed, 40 skipped\n")
 
 
 class CorpusAcceptanceTest(unittest.TestCase):
@@ -37,7 +43,8 @@ class CorpusAcceptanceTest(unittest.TestCase):
     def test_measured_failures_are_not_discarded(self):
         result = replay_measurements(suite(SUMMARY, failures=1), 475)
         self.assertEqual(result["records"]["failed"], 2)
-        self.assertEqual(result["mirrors"], {"attempted": 12, "passed": 10, "failed": 2, "skipped": 40})
+        self.assertEqual(result["mirrors"], {"attempted": 120, "passed": 100, "failed": 2, "skipped": 40})
+        self.assertEqual(result["min_mirror_passes"], FULL_CORPUS_MIN_MIRROR_PASSES)
         self.assertEqual(result["junit"]["failures"], 1)
         self.assertFalse(result["timed_out_or_blocked"])
 
@@ -53,7 +60,31 @@ class CorpusAcceptanceTest(unittest.TestCase):
 
     def test_zero_successful_mirrors_refuses(self):
         with self.assertRaisesRegex(ValueError, "No successful Doris mirrors"):
-            replay_measurements(suite(SUMMARY.replace("10 passed", "0 passed")), 475)
+            replay_measurements(suite(SUMMARY.replace("100 passed", "0 passed")), 475)
+
+    def test_below_general_conformance_mirror_threshold_refuses_despite_high_oracle_passes(self):
+        low_mirrors = (
+            "corpus replay: 475 files\n  ran 400 (records: 8000 passed, 0 failed, 7 skipped)\n"
+            "  mirrors: 12 attempted, 10 passed, 0 failed, 40 skipped\n"
+        )
+        with self.assertRaisesRegex(ValueError, "Insufficient successful Doris mirrors"):
+            replay_measurements(suite(low_mirrors), 475)
+
+    def test_selective_run_preserves_positive_mirror_threshold(self):
+        selective = (
+            "corpus replay: 2 files\n  ran 2 (records: 20 passed, 0 failed, 0 skipped)\n"
+            "  mirrors: 2 attempted, 1 passed, 0 failed, 1 skipped\n"
+        )
+        result = replay_measurements(suite(selective), 2, SELECTED_CORPUS_MIN_MIRROR_PASSES)
+        self.assertEqual(result["mirrors"]["passed"], 1)
+        self.assertEqual(result["min_mirror_passes"], SELECTED_CORPUS_MIN_MIRROR_PASSES)
+        with self.assertRaisesRegex(ValueError, "No successful Doris mirrors"):
+            replay_measurements(suite(selective.replace("1 passed", "0 passed")), 2, SELECTED_CORPUS_MIN_MIRROR_PASSES)
+
+    def test_non_positive_mirror_threshold_refuses(self):
+        for bad in (0, -5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "positive"):
+                replay_measurements(suite(SUMMARY), 475, bad)
 
     def test_timeouts_and_quarantine_are_visible(self):
         for reason in ("TIMEOUT: slow file", "BLOCKED: quarantined worker"):
