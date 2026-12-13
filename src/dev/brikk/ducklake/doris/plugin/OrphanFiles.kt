@@ -6,9 +6,10 @@ import java.time.Instant
  * The orphan selection for `remove_orphan_files`, kept pure so it can be tested exhaustively.
  *
  * A listed object is an orphan only if all hold: its basename is `ducklake-*` with a managed
- * extension (the gate that keeps a user's own `data.parquet` or `_SUCCESS` safe), it is not a known
- * referenced path, it is not inside a known dataset directory, and it is older than the cutoff.
- * When in doubt a file is kept.
+ * extension (the gate that keeps a user's own `data.parquet` or `_SUCCESS` safe), none of its
+ * actual path ancestor directories end with `.lance` (checked on the object path, never the S3
+ * bucket name), it is not a known referenced path, it is not inside a known dataset directory, and
+ * it is older than the cutoff. When in doubt a file is kept.
  *
  * Managed extensions are `.parquet`, `.puffin` (deletion vectors) and `.db` (DuckDB-format data);
  * the Trino plugin's `.vortex` and `.lance` are not present in a Doris deployment.
@@ -16,6 +17,7 @@ import java.time.Instant
 internal object OrphanFiles {
 
     private const val DUCKLAKE_FILE_PREFIX = "ducklake-"
+    private const val LANCE_DIR_SUFFIX = ".lance"
 
     private val MANAGED_FILE_EXTENSIONS = listOf(".parquet", ".puffin", ".db")
 
@@ -36,9 +38,25 @@ internal object OrphanFiles {
             entry.lastModified.isBefore(cutoff)
 
     fun isDucklakeManagedResidue(uri: String): Boolean {
-        val basename = uri.substringAfterLast('/')
+        val pathOnly = objectPath(uri)
+        val segments = pathOnly.split('/')
+        if (segments.dropLast(1).any { it.endsWith(LANCE_DIR_SUFFIX, ignoreCase = true) }) {
+            return false
+        }
+        val basename = segments.last()
         return basename.startsWith(DUCKLAKE_FILE_PREFIX) &&
             MANAGED_FILE_EXTENSIONS.any { basename.endsWith(it, ignoreCase = true) }
+    }
+
+    /** Extracts the path portion after `scheme://authority/` so S3 bucket names are never treated as path segments. */
+    internal fun objectPath(uri: String): String {
+        val schemeSep = uri.indexOf("://")
+        if (schemeSep < 0) {
+            return uri
+        }
+        val afterScheme = uri.substring(schemeSep + 3)
+        val pathStart = afterScheme.indexOf('/')
+        return if (pathStart < 0) "" else afterScheme.substring(pathStart + 1)
     }
 }
 
@@ -70,4 +88,25 @@ internal class KnownPathIndex {
         }
         return false
     }
+}
+
+/**
+ * Retained DATA/DELETE ownership index distinguishing exact `(fileId, objectIdentity)` ownership
+ * (for cancelling obsolete schedule tuples) from general path or directory-prefix overlap
+ * (which defers deletion without removing the schedule tuple).
+ */
+internal class RetainedOwnershipIndex {
+    private val exactOwned = HashSet<Pair<Long, String>>()
+    private val paths = KnownPathIndex()
+
+    fun add(fileId: Long, uri: String) {
+        val identity = S3WarehouseBlobStore.objectIdentity(uri)
+        exactOwned.add(fileId to identity)
+        paths.add(uri)
+    }
+
+    fun isExactOwner(dataFileId: Long, uri: String): Boolean =
+        (dataFileId to S3WarehouseBlobStore.objectIdentity(uri)) in exactOwned
+
+    fun containsPath(uri: String): Boolean = paths.contains(uri)
 }

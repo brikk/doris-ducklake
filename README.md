@@ -168,8 +168,20 @@ ALTER TABLE dl.sales.orders EXECUTE remove_orphan_files(dry_run = 'true');
 
 `maintenance.min-retention` defaults to `7d` and floors age-based thresholds.
 Explicit `snapshot_ids` bypass that floor. Expiry schedules files; cleanup
-physically deletes them. Orphan cleanup selects only old, unreferenced managed
-residue, not arbitrary Parquet files. A grace period is not a concurrency lock.
+plans all eligible scheduled pages (`listScheduledFilePage`) and scans retained
+DATA/DELETE ownership once inside a pinned read session under hard entry/byte
+budgets (`maintenance.cleanup.sql-page-size`, `maintenance.cleanup.max-traversed-entries`,
+`maintenance.cleanup.max-traversed-bytes`), cancels exact retained-owned obsolete
+schedule tuples before live storage effects (never in dry runs; path-overlap
+entries stay deferred), then deletes unretained blobs and removes exact succeeded
+tuples in chunks. Orphan cleanup pages retained DATA/DELETE references and the full
+scheduled queue (`listScheduledFileReferencePage`, including young/undated rows) in
+one pinned read session and streams object listing (1000+ pages, raw/dir budget
+charging, `.lance` actual-path ancestor exclusion) before deleting only old
+unreferenced managed residue. Both procedures re-check `currentSnapshotId` before
+live effects to block concurrent commits (such as `add_files` of already-aged files)
+during scanning; a snapshot check is not a reader/writer lease, so external
+concurrent writers still require administrative coordination.
 Maintenance currently uses the S3 client and has a narrower credential surface
 than native reads, including a session-token limitation.
 
