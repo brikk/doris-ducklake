@@ -326,15 +326,9 @@ internal class DuckLakeScanPlanningBoundsTest {
         }.isInstanceOf(CancellationException::class.java)
         assertThat(neverCalled.sessionCalls).isZero()
 
-        // Mid-paging cancel propagates to DucklakeReadSessionControl and stops before page 2.
+        // Mid-paging cancel sets immediate sticky signal and stops before page 2.
         val midContext = ConnectorScanContext()
-        var observedControl: DucklakeReadSessionControl? = null
         val cancellingSource = object : FakePagedReadSource(files = listOf(dataFile(1L, "a.parquet"), dataFile(2L, "b.parquet"))) {
-            override fun <T> readSession(control: DucklakeReadSessionControl, action: Supplier<T>): T {
-                observedControl = control
-                return super.readSession(control, action)
-            }
-
             override fun getDataFilesPage(tableId: Long, snapshotId: Long, after: DucklakeDataFileCursor?, limit: Int): List<DucklakeDataFilePageEntry> {
                 val page = super.getDataFilesPage(tableId, snapshotId, after, limit)
                 if (after == null) {
@@ -351,7 +345,7 @@ internal class DuckLakeScanPlanningBoundsTest {
                 cancellingSource,
             ).planScan(null, ConnectorScanRequest.builder(handle, emptyList()).scanContext(midContext).build())
         }.isInstanceOf(CancellationException::class.java)
-        assertThat(observedControl?.isCancelled).isTrue()
+        assertThat(midContext.isCancelled).isTrue()
         assertThat(cancellingSource.dataFilePageCalls).isEqualTo(1)
 
         // Thread interruption fails with CancellationException and preserves the interrupt flag.
@@ -383,7 +377,7 @@ internal class DuckLakeScanPlanningBoundsTest {
             DuckLakePathResolver(catalog, "/warehouse"),
             mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "50ms"),
             slowSource,
-            clock::get,
+            nanoClock = clock::get,
         )
         assertThatThrownBy { provider.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build()) }
             .isInstanceOf(DorisConnectorException::class.java)

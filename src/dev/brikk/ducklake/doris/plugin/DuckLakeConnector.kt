@@ -26,6 +26,7 @@ class DuckLakeConnector internal constructor(
 ) : Connector {
     private val properties = properties.toMap()
     private val planningLimits: DuckLakePlanningLimits by lazy { DuckLakePlanningLimits.from(this.properties) }
+    private val cancelDispatcher = DuckLakeCancelDispatcher("ducklake-cancel-${context.catalogName}")
     private val catalogHolder = lazy { buildCatalog() }
     private val catalog: JdbcDucklakeCatalog by catalogHolder
 
@@ -35,6 +36,7 @@ class DuckLakeConnector internal constructor(
             DuckLakePathResolver(catalog, warehouse()),
             properties,
             JdbcPlanningReadSource(catalog),
+            cancelDispatcher,
         )
     }
     private val writePlanProvider: DuckLakeWritePlanProvider by lazy {
@@ -103,7 +105,7 @@ class DuckLakeConnector internal constructor(
             catalogDatabasePassword =
                 properties.getOrDefault(DuckLakeConnectorProperties.METADATA_PASSWORD, "")
             dataPath = warehouse()
-            DuckLakePoolProperties.configure(this, properties)
+            DuckLakePoolProperties.configure(this, properties, planningLimits)
             // The library enforces this on every session, so a lake migrated to 1.1 under a live
             // connector is refused on its next read rather than scanned with the wrong semantics.
             requiredCatalogFormat = DucklakeCatalogFormat.V1_0
@@ -136,7 +138,14 @@ class DuckLakeConnector internal constructor(
      */
     @Throws(IOException::class)
     override fun close() {
-        if (catalogHolder.isInitialized()) catalog.close()
+        var firstFailure: Throwable? = null
+        runCatching { cancelDispatcher.close() }.onFailure { firstFailure = it }
+        if (catalogHolder.isInitialized()) {
+            runCatching { catalog.close() }.onFailure { failure ->
+                firstFailure?.addSuppressed(failure) ?: run { firstFailure = failure }
+            }
+        }
+        firstFailure?.let { throw it }
     }
 
     internal fun properties(): Map<String, String> = properties

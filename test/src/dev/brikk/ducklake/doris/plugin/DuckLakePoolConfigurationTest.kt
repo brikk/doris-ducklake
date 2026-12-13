@@ -46,8 +46,37 @@ internal class DuckLakePoolConfigurationTest {
         assertThat(config.catalogConnectionIdleTimeout).isEqualTo(Duration.ZERO)
         assertThat(config.catalogConnectionMaxLifetime).isEqualTo(Duration.ZERO)
         assertThat(config.catalogConnectionTimeout).isEqualTo(Duration.ofMillis(250))
-        assertThat(connector(mapOf("catalog.connection-timeout" to "0ms")).catalogConfiguration().catalogConnectionTimeout)
-            .isEqualTo(Duration.ZERO)
+        // Unbounded 0ms connection timeout would defeat planning deadlines and is disallowed.
+        for (unbounded in listOf("0ms", "0s")) {
+            assertThatThrownBy {
+                connector(mapOf("catalog.connection-timeout" to unbounded)).catalogConfiguration()
+            }.isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("catalog.connection-timeout")
+        }
+    }
+
+    @Test
+    fun connectionTimeoutIsBoundedByPlanningTimeout() {
+        val tightened = connector(mapOf("planning.timeout" to "2s")).catalogConfiguration()
+        assertThat(tightened.catalogConnectionTimeout).isEqualTo(Duration.ofSeconds(2))
+
+        val subHikariFloor = connector(mapOf("planning.timeout" to "50ms")).catalogConfiguration()
+        assertThat(subHikariFloor.catalogConnectionTimeout).isEqualTo(Duration.ofMillis(250))
+
+        val explicitTighter = connector(
+            mapOf("planning.timeout" to "2s", "catalog.connection-timeout" to "500ms"),
+        ).catalogConfiguration()
+        assertThat(explicitTighter.catalogConnectionTimeout).isEqualTo(Duration.ofMillis(500))
+
+        assertThatThrownBy {
+            connector(mapOf("planning.timeout" to "2s", "catalog.connection-timeout" to "3s")).preCreateValidation(null)
+        }.isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("catalog.connection-timeout")
+
+        assertThatThrownBy {
+            connector(mapOf("catalog.connection-timeout" to "31s")).preCreateValidation(null)
+        }.isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("catalog.connection-timeout")
     }
 
     @Test

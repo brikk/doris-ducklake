@@ -5,6 +5,7 @@ import org.apache.doris.connector.spi.DorisConnectorException
 import org.apache.doris.connector.spi.scan.ConnectorScanContext
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Per-call accounting for pages, data files, partition values, aggregate path/metadata UTF-8 bytes,
@@ -17,6 +18,7 @@ internal class DuckLakePlanningBudget(
     val limits: DuckLakePlanningLimits,
     private val scanContext: ConnectorScanContext? = null,
     private val control: DucklakeReadSessionControl? = null,
+    private val cancelledFlag: AtomicBoolean? = null,
     private val nanoClock: () -> Long = System::nanoTime,
 ) {
     private val deadlineNanos: Long = nanoClock() + TimeUnit.MILLISECONDS.toNanos(limits.timeoutMillis)
@@ -36,8 +38,9 @@ internal class DuckLakePlanningBudget(
 
     fun checkActive() {
         scanContext?.checkCancelled()
-        if (control?.isCancelled == true || Thread.currentThread().isInterrupted) {
-            val reason = if (control?.isCancelled == true) "cancelled" else "interrupted"
+        val cancelled = cancelledFlag?.get() == true || control?.isCancelled == true
+        if (cancelled || Thread.currentThread().isInterrupted) {
+            val reason = if (cancelled) "cancelled" else "interrupted"
             throw CancellationException("DuckLake scan planning was $reason")
         }
         if (isExpired()) {

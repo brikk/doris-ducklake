@@ -19,4 +19,10 @@ internal data class DuckLakeTableHandle(
     val pushedFilter: ConnectorExpression? = null,
     /** Data-file ids that survived pruning; null means scan every file. */
     val prunedFileIds: Set<Long>? = null,
+    /**
+     * Exact data-file ids inspected and excluded by `applyFilter`. Keeping the excluded complement
+     * ensures concurrent F07 rewrites/flushes introducing new file ids at the pinned snapshot are
+     * conservatively retained for the BE to filter rather than silently dropped.
+     */
+    val prunedExcludedFileIds: Set<Long>? = null,
 ) : ConnectorTableHandle

@@ -27,11 +27,25 @@ proof; the related finding ID points at [FINDINGS.md](FINDINGS.md).
   `planning.timeout` ≤ 30s). Production JDBC planning drains active data files via
   `JdbcDucklakeCatalog.getDataFilesPage` and target-file partition values via
   `getFilePartitionValuesByFileIdsPage` with strict monotonic cursor validation and
-  terminal empty pages, with no silent fallback to unbounded table-wide reads.
-  Exceeding any bound fails closed before returning ranges.
-- `planScan` links API30 `ConnectorScanContext.whenCancelled` to
-  `DucklakeReadSessionControl.cancel()` and checks cancellation, thread interruption, and
-  the monotonic millisecond deadline before and during paging and before returning ranges.
+  terminal empty pages, with no silent fallback to unbounded table-wide reads. `statsPrune`
+  preflights active files under the same `REPEATABLE READ` session and charges inspected
+  file count per predicate before each `findDataFileIdsInRange` call; per-file identity,
+  hive-path, and bucket expansions charge work before indexing or parsing. Exceeding any
+  bound fails closed before returning ranges.
+- `catalog.connection-timeout` disallows HikariCP's unbounded `0` sentinel and is capped
+  to `max(250ms, planning.timeout)` (automatically tightened when unset alongside a shorter
+  `planning.timeout`) so pool acquisition cannot defeat the planning deadline.
+- `planScan` registers an immediate non-blocking sticky signal on API30
+  `ConnectorScanContext.whenCancelled` and dispatches JDBC `DucklakeReadSessionControl.cancel()`
+  asynchronously on a bounded lifecycle-owned daemon executor shut down on `DuckLakeConnector.close()`.
+  On Doris's current synchronous `PluginDrivenScanNode` path, the engine supplies an unwired
+  default `ConnectorScanContext` (so `KILL QUERY` does not invoke `whenCancelled` today);
+  bounded statement/connection timeouts and cooperative thread interruption remain the active
+  live safeguards.
+- `applyFilter` records the exact excluded file-id complement (`prunedExcludedFileIds`)
+  from its bounded active-file snapshot so concurrent F07 rewrites or inline flushes
+  introducing new file IDs at the pinned snapshot between `applyFilter` and `planScan` are
+  conservatively retained for the BE to filter rather than silently dropped.
 - Emitted scan ranges are point-in-time file references resolved in a read-only
   `REPEATABLE READ` catalog transaction that closes before execution — not physical file
   leases. Operators must keep snapshot and object retention grace periods longer than

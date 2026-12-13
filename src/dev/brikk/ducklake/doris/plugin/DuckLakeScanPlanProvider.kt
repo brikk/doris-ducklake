@@ -5,9 +5,6 @@ import java.util.Optional
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDataFile
-import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
-import dev.brikk.ducklake.catalog.DucklakePartitionSpec
-import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 
 import org.apache.doris.connector.spi.ConnectorSession
 import org.apache.doris.connector.spi.DorisConnectorException
@@ -40,6 +37,7 @@ internal class DuckLakeScanPlanProvider(
     private val pathResolver: DuckLakePathResolver,
     catalogProperties: Map<String, String>,
     private val readSource: DuckLakePlanningReadSource = defaultPlanningReadSource(catalog),
+    private val cancelDispatcher: DuckLakeCancelDispatcher? = null,
     private val nanoClock: () -> Long = System::nanoTime,
 ) : ConnectorScanPlanProvider {
 
@@ -49,7 +47,8 @@ internal class DuckLakeScanPlanProvider(
 
     /**
      * `requiredPartitions` is not consumed: file pruning is predicate-driven via
-     * [DuckLakeTableHandle.prunedFileIds]. `limit` is consumed when the trim is provably safe.
+     * [DuckLakeTableHandle.prunedFileIds] / [DuckLakeTableHandle.prunedExcludedFileIds].
+     * `limit` is consumed when the trim is provably safe.
      */
     override fun planScan(
         session: ConnectorSession?,
@@ -57,9 +56,12 @@ internal class DuckLakeScanPlanProvider(
     ): List<ConnectorScanRange> =
         DuckLakePlanningReader.runControlled(
             readSource = readSource,
-            limits = planningLimits,
-            scanContext = request.scanContext,
-            nanoClock = nanoClock,
+            context = PlanningExecutionContext(
+                limits = planningLimits,
+                scanContext = request.scanContext,
+                cancelDispatcher = cancelDispatcher,
+                nanoClock = nanoClock,
+            ),
         ) { budget ->
             planScanInternal(request, budget)
         }
@@ -120,7 +122,13 @@ internal class DuckLakeScanPlanProvider(
         } else {
             selectScanFiles(dlHandle, request, dataFiles, budget)
         }
-        val partitions = resolvePartitionContext(dlHandle, dataFiles, scanFiles, budget)
+        val partitions = DuckLakeScanPartitionContext.resolve(
+            catalog,
+            readSource,
+            dlHandle,
+            DuckLakeScanPartitionContext.FileSelection(dataFiles, scanFiles),
+            budget,
+        )
 
         if (serveCount) {
             val ranges = planCountPushdown(dataFiles, tableDataPath, partitions, budget)
@@ -149,8 +157,15 @@ internal class DuckLakeScanPlanProvider(
         dataFiles: List<DucklakeDataFile>,
         budget: DuckLakePlanningBudget,
     ): List<DucklakeDataFile> {
+        val excludedIds = dlHandle.prunedExcludedFileIds
         val prunedIds = dlHandle.prunedFileIds
-        val prunedFiles = if (prunedIds != null) dataFiles.filter { it.dataFileId in prunedIds } else dataFiles
+        val prunedFiles = when {
+            // Retain unknown replacement/flushed file IDs introduced between applyFilter and planScan
+            // (F07): the BE always re-evaluates the full pushed predicate.
+            excludedIds != null -> dataFiles.filter { it.dataFileId !in excludedIds }
+            prunedIds != null -> dataFiles.filter { it.dataFileId in prunedIds }
+            else -> dataFiles
+        }
         return trimFilesToLimit(prunedFiles, dlHandle, request, dataFiles, budget)
     }
 
@@ -274,7 +289,7 @@ internal class DuckLakeScanPlanProvider(
     private fun planCountPushdown(
         dataFiles: List<DucklakeDataFile>,
         tableDataPath: String,
-        partitions: PartitionContext,
+        partitions: DuckLakeScanPartitionContext,
         budget: DuckLakePlanningBudget,
     ): List<ConnectorScanRange> {
         val first = dataFiles.firstOrNull() ?: return listOf()
@@ -323,20 +338,22 @@ internal class DuckLakeScanPlanProvider(
     private fun buildRange(
         file: DucklakeDataFile,
         tableDataPath: String,
-        partitions: PartitionContext,
+        partitions: DuckLakeScanPartitionContext,
         pushDownRowCount: Long,
         budget: DuckLakePlanningBudget,
     ): DuckLakeScanRange {
         budget.chargeWork(1L)
         val absolutePath = pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
         budget.chargeText(absolutePath)
-        val hiveColumns = hivePartitionValues(file, partitions, absolutePath)
-        val fePartitionValues = LinkedHashMap<String, String>()
-        fePartitionValues.putAll(identityPartitionValues(file, partitions))
-        fePartitionValues.putAll(hiveColumns)
-        for ((key, value) in fePartitionValues) {
-            budget.chargeText(key)
-            budget.chargeText(value)
+        val identityColumns = partitions.identityPartitionValues(file, budget)
+        val hiveColumns = partitions.hivePartitionValues(file, absolutePath, budget)
+        val fePartitionValues: Map<String, String> = when {
+            hiveColumns.isEmpty() -> identityColumns
+            identityColumns.isEmpty() -> hiveColumns
+            else -> LinkedHashMap<String, String>(identityColumns.size + hiveColumns.size).apply {
+                putAll(identityColumns)
+                putAll(hiveColumns)
+            }
         }
         val positionDeletes = resolvePositionDeletes(file, tableDataPath)
         for (delete in positionDeletes) {
@@ -355,153 +372,6 @@ internal class DuckLakeScanPlanProvider(
             .columnsFromPath(hiveColumns)
             .pushDownRowCount(pushDownRowCount)
             .build()
-    }
-
-    /**
-     * Body-absent partition columns of a hive-layout `add_files` file, parsed from the path. The name
-     * map keys by the original hive dir key (pre-rename); the emitted key is the current column name.
-     *
-     * A NULL hive value (`__HIVE_DEFAULT_PARTITION__`, or a key missing from the path) is refused: the
-     * BE's `columns_from_path` fill cannot represent SQL NULL — it fills the literal string, and a NULL
-     * predicate over such a column crashes the reader.
-     */
-    private fun hivePartitionValues(
-        file: DucklakeDataFile,
-        partitions: PartitionContext,
-        absolutePath: String,
-    ): Map<String, String> {
-        val mappingId = file.mappingId ?: return emptyMap()
-        val pathKeysByColumnId = partitions.partitionNameMapsByMappingId[mappingId] ?: return emptyMap()
-        if (pathKeysByColumnId.isEmpty()) {
-            return emptyMap()
-        }
-        val pathValues = HivePartitionPath.parse(absolutePath)
-        val out = LinkedHashMap<String, String>(pathKeysByColumnId.size)
-        for ((columnId, pathKey) in pathKeysByColumnId) {
-            val columnName = partitions.columnNamesById[columnId] ?: continue
-            val raw = pathValues[pathKey.lowercase(Locale.ROOT)]
-            if (raw == null || raw == HivePartitionPath.HIVE_DEFAULT_PARTITION) {
-                throw DorisConnectorException(
-                    "reading a hive-layout add_files file with a NULL partition value (column " +
-                        "'$columnName', file '$absolutePath') is not supported yet by the Doris connector: " +
-                        "the BE's columns_from_path fill cannot represent SQL NULL for a path partition " +
-                        "(it would return the literal sentinel, and a NULL predicate over it crashes the " +
-                        "reader). Rewrite the table so partition values are non-null, or read via DuckDB.",
-                )
-            }
-            out[columnName] = HivePartitionPath.urlDecode(raw)
-        }
-        return out
-    }
-
-    /**
-     * Partition inputs resolved once per plan. The active spec is the last of the table's specs. Only
-     * identity fields are surfaced as partition values (derived values like `year(ts)` must not be
-     * presented as raw column values), so bucket/temporal-only specs skip the extra round-trips.
-     * File partition values are fetched via bounded by-ID pages scoped strictly to [targetFiles].
-     */
-    private fun resolvePartitionContext(
-        dlHandle: DuckLakeTableHandle,
-        dataFiles: List<DucklakeDataFile>,
-        targetFiles: List<DucklakeDataFile>,
-        budget: DuckLakePlanningBudget,
-    ): PartitionContext {
-        if (targetFiles.isEmpty()) {
-            return PartitionContext.UNPARTITIONED
-        }
-        val specs = DuckLakePlanningReader.readPartitionSpecs(
-            readSource,
-            dlHandle.tableId,
-            dlHandle.snapshotId,
-            budget,
-        )
-        val activeSpec = specs.lastOrNull()
-
-        // `is_partition` name-map entries are the only per-file signal that a file is hive-layout
-        // (partition columns in the path) rather than native (partition columns in the body).
-        val mappingIds = dataFiles.mapNotNull { it.mappingId }.distinct()
-        val partitionNameMaps = DuckLakePlanningReader.readPartitionNameMaps(catalog, mappingIds, budget)
-        val hasHiveLayout = partitionNameMaps.values.any { it.isNotEmpty() }
-        val hasIdentityField =
-            activeSpec?.fields?.any { it.transform == DucklakePartitionTransform.IDENTITY } == true
-
-        if (activeSpec == null && !hasHiveLayout) {
-            return PartitionContext.UNPARTITIONED
-        }
-
-        // Lowercased to match Doris's identifier convention.
-        val columnNamesById =
-            if (hasIdentityField || hasHiveLayout) {
-                DuckLakePlanningReader.readTableColumns(catalog, dlHandle.tableId, dlHandle.snapshotId, budget)
-                    .associate { it.columnId to it.columnName.lowercase(Locale.ROOT) }
-            } else {
-                mapOf()
-            }
-        val valuesByFileId =
-            if (hasIdentityField) {
-                val activePartitionId = requireNotNull(activeSpec).partitionId
-                val identityFileIds = targetFiles
-                    .filter { it.partitionId == null || it.partitionId == activePartitionId }
-                    .map { it.dataFileId }
-                DuckLakePlanningReader.drainFilePartitionValuesByFileIds(
-                    readSource,
-                    dlHandle.tableId,
-                    dlHandle.snapshotId,
-                    identityFileIds,
-                    budget,
-                )
-            } else {
-                mapOf()
-            }
-        return PartitionContext(activeSpec, valuesByFileId, columnNamesById, partitionNameMaps)
-    }
-
-    /**
-     * `columnName -> value` for identity fields of the active spec, in spec order. A file written under
-     * a retired spec yields an empty map: stored values are keyed by that spec's `partition_key_index`,
-     * and every spec numbers keys from 0, so mapping them through the active spec would be wrong.
-     */
-    private fun identityPartitionValues(
-        file: DucklakeDataFile,
-        partitions: PartitionContext,
-    ): Map<String, String> {
-        val spec = partitions.activeSpec ?: return mapOf()
-        val filePartitionId = file.partitionId
-        if (filePartitionId != null && filePartitionId != spec.partitionId) {
-            return mapOf()
-        }
-        val values = partitions.valuesByFileId[file.dataFileId] ?: return mapOf()
-        if (values.isEmpty()) {
-            return mapOf()
-        }
-        val byKeyIndex = values.associate { it.partitionKeyIndex to it.partitionValue }
-        val out = LinkedHashMap<String, String>()
-        for (field in spec.fields) {
-            if (field.transform == DucklakePartitionTransform.IDENTITY) {
-                val value = byKeyIndex[field.partitionKeyIndex]
-                val columnName = partitions.columnNamesById[field.columnId]
-                if (value != null && columnName != null) {
-                    out[columnName] = value
-                }
-            }
-        }
-        return out
-    }
-
-    private class PartitionContext(
-        val activeSpec: DucklakePartitionSpec?,
-        val valuesByFileId: Map<Long, List<DucklakeFilePartitionValue>>,
-        val columnNamesById: Map<Long, String>,
-        /** mappingId → (columnId → hive path key); empty for native tables. */
-        val partitionNameMapsByMappingId: Map<Long, Map<Long, String>> = mapOf(),
-    ) {
-        /** A table-level fact, independent of whether a given file recorded values. */
-        val partitionBearing: Boolean
-            get() = activeSpec != null || partitionNameMapsByMappingId.values.any { it.isNotEmpty() }
-
-        companion object {
-            val UNPARTITIONED = PartitionContext(null, mapOf(), mapOf(), mapOf())
-        }
     }
 
     /** The catalog guarantees at most one active delete file per data file per snapshot and inlines it on the row. */
@@ -528,8 +398,7 @@ internal class DuckLakeScanPlanProvider(
         filter: Optional<ConnectorExpression>,
     ): Map<String, String> = DuckLakePlanningReader.runControlled(
         readSource = readSource,
-        limits = planningLimits,
-        nanoClock = nanoClock,
+        context = PlanningExecutionContext(planningLimits, nanoClock = nanoClock),
     ) { budget ->
         val out: MutableMap<String, String> = linkedMapOf()
         // Without this PluginDrivenScanNode defaults to FORMAT_JNI and the iceberg reader bails.

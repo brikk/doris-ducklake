@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.sql.SQLTimeoutException
+import java.sql.SQLTransientConnectionException
 import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
@@ -204,6 +205,59 @@ internal class DuckLakeScanPlanningJdbcTest {
         }
     }
 
+    @Test
+    fun poolAcquisitionTimeoutTracksPlanningTimeoutUnderContention() {
+        val props = properties(mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "1s"))
+        DuckLakeConnectorProvider().create(props, FakeConnectorContext("dl", 1L)).use { connector ->
+            val handle = connector.getMetadata(null).getTableHandle(null, "sales", "by_region")
+                .orFail("expected sales.by_region handle")
+            val plan = connector.getScanPlanProvider()
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                DriverManager.getConnection(isolated.jdbcUrl(), isolated.user(), isolated.password()).use { blocker ->
+                    blocker.autoCommit = false
+                    blocker.createStatement().use { stmt ->
+                        stmt.execute("LOCK TABLE ducklake_data_file IN ACCESS EXCLUSIVE MODE")
+                    }
+                    try {
+                        // Thread 1 occupies the single pool connection (blocked on the lock for up to 1s).
+                        val holder = executor.submit(Callable {
+                            runCatching {
+                                plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())
+                            }
+                        })
+                        waitForBlockedDataFileQuery()
+
+                        // Thread 2 attempts to acquire a connection from the saturated 1-connection pool.
+                        // Without bounding connection-timeout to planning.timeout, this would wait 30s.
+                        val startNanos = System.nanoTime()
+                        assertThatThrownBy {
+                            plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())
+                        }
+                            .isInstanceOf(DorisConnectorException::class.java)
+                            .hasMessageContaining("exceeded timeout")
+                            .satisfies({ thrown ->
+                                assertThat(
+                                    hasSqlTransientConnection(thrown) ||
+                                        hasSqlState57014(thrown) ||
+                                        hasSqlTimeout(thrown),
+                                ).describedAs("expected bounded timeout cause: %s", thrown).isTrue()
+                            })
+                        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+                        assertThat(elapsedMillis).isLessThan(5_000L)
+                        holder.get(5, TimeUnit.SECONDS)
+                    } finally {
+                        blocker.rollback()
+                    }
+                }
+                assertThat(idleInTransactionCount()).isZero()
+                assertThat(plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())).hasSize(2)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
     private fun waitForBlockedDataFileQuery() {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         DriverManager.getConnection(isolated.jdbcUrl(), isolated.user(), isolated.password()).use { probe ->
@@ -247,4 +301,7 @@ internal class DuckLakeScanPlanningJdbcTest {
 
     private fun hasSqlTimeout(thrown: Throwable): Boolean =
         generateSequence(thrown) { it.cause }.any { it is SQLTimeoutException }
+
+    private fun hasSqlTransientConnection(thrown: Throwable): Boolean =
+        generateSequence(thrown) { it.cause }.any { it is SQLTransientConnectionException }
 }
