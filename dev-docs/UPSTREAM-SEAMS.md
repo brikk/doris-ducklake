@@ -12,8 +12,22 @@ would have to change upstream to close a gap. Finding IDs refer to [FINDINGS.md]
   `_ducklake_internal_snapshot_id`; the BE has no hook to drop rows newer than the pin.
 - **No statement-wide metadata lease** (F07). A snapshot id pins logical state, but
   flush/compaction can rewrite files between the FE's metadata calls. Each SPI call opens
-  its own catalog session; `ConnectorStatementScope` could carry one view if the engine
-  threaded it through planning.
+  its own controlled catalog read session; `ConnectorStatementScope` could carry one view
+  if the engine threaded it through planning.
+- **Per-call cancellation scope.** API30 `ConnectorScanRequest.getScanContext()` gives
+  `planScan` an in-flight cancellation hook (`whenCancelled` → `DucklakeReadSessionControl.cancel()`),
+  but `getScanNodeProperties`, `applyFilter`, and `getTableStatistics` receive only
+  `ConnectorSession`, so they rely on `DucklakeReadSessionControl` timeouts, exact
+  millisecond deadlines, and cooperative thread interruption.
+- **No physical file retention lease.** Scan ranges carry resolved warehouse paths after
+  the catalog read transaction closes; neither Doris nor DuckLake holds an object lease
+  during BE execution, so concurrent expiry/cleanup requires an operator retention grace
+  window wider than query duration.
+- **Snapshot-active partition specs.** Legacy 1.0 exposes SQL-paged by-ID partition APIs
+  (`getFilePartitionValuesByFileIdsPage`, `getPartitionFieldsByIdsPage`), but determining
+  which spec is active at a snapshot (including tables with retired specs or no files
+  written under a newly added spec) still uses `getPartitionSpecs(tableId, snapshotId)`
+  inside the controlled read session.
 - **Field identity is table-wide** (F11/F12). The schema dictionary is one per scan, but
   `add_files` tables carry a name mapping per file. The scan-node `name_mapping` union
   cannot express every per-file mapping, so those shapes are refused for nested columns.

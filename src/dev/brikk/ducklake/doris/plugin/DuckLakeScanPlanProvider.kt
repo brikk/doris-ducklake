@@ -2,7 +2,6 @@ package dev.brikk.ducklake.doris.plugin
 
 import java.util.Locale
 import java.util.Optional
-import java.util.function.Supplier
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDataFile
@@ -23,9 +22,14 @@ import org.apache.doris.thrift.TIcebergFileDesc
 import org.apache.doris.thrift.TTableFormatFileDesc
 
 /**
- * Splits a DuckLake table read into one scan range per data file active at the snapshot pinned on
- * the [DuckLakeTableHandle]. Also collapses COUNT(*) to a single metadata-served range and trims
- * the file list under LIMIT when either is provably exact.
+ * Splits a DuckLake 1.0 table read into one scan range per data file active at the snapshot pinned
+ * on [DuckLakeTableHandle]. Collapses COUNT(*) to a single metadata-served range and trims the file
+ * list under LIMIT when either is provably exact.
+ *
+ * All catalog reads during scan planning run inside a controlled read session bounded by
+ * [DuckLakePlanningLimits] (pages, active data files, partition values, aggregate path/metadata
+ * UTF-8 bytes, work units, deadline, and API30 [org.apache.doris.connector.spi.scan.ConnectorScanContext]
+ * cancellation). Emitted ranges are point-in-time file references, not physical retention leases.
  *
  * Anything the Doris BE reader cannot apply correctly (inlined deletes, historical reads over delete
  * files, partially-compacted files older than the pin) is refused with an explanatory error rather
@@ -35,9 +39,12 @@ internal class DuckLakeScanPlanProvider(
     private val catalog: DucklakeCatalog,
     private val pathResolver: DuckLakePathResolver,
     catalogProperties: Map<String, String>,
+    private val readSource: DuckLakePlanningReadSource = defaultPlanningReadSource(catalog),
+    private val nanoClock: () -> Long = System::nanoTime,
 ) : ConnectorScanPlanProvider {
 
     private val catalogProperties: Map<String, String> = catalogProperties.toMap()
+    private val planningLimits: DuckLakePlanningLimits = DuckLakePlanningLimits.from(this.catalogProperties)
     private val inlinedData = DuckLakeInlinedDataRanges(catalog, this.catalogProperties)
 
     /**
@@ -48,14 +55,14 @@ internal class DuckLakeScanPlanProvider(
         session: ConnectorSession?,
         request: ConnectorScanRequest,
     ): List<ConnectorScanRange> =
-        catalog.readSession(Supplier {
-            planScanInternal(
-                handle = request.tableHandle,
-                filter = request.filter,
-                countPushdown = request.isCountPushdown,
-                limit = request.limit,
-            )
-        })
+        DuckLakePlanningReader.runControlled(
+            readSource = readSource,
+            limits = planningLimits,
+            scanContext = request.scanContext,
+            nanoClock = nanoClock,
+        ) { budget ->
+            planScanInternal(request, budget)
+        }
 
     /** Delete-file paths carried on a range's iceberg params, for the VERBOSE per-backend EXPLAIN block. */
     override fun getDeleteFiles(tableFormatParams: TTableFormatFileDesc?): List<String> {
@@ -73,13 +80,13 @@ internal class DuckLakeScanPlanProvider(
     }
 
     private fun planScanInternal(
-        handle: ConnectorTableHandle,
-        filter: Optional<ConnectorExpression>,
-        countPushdown: Boolean,
-        limit: Long,
+        request: ConnectorScanRequest,
+        budget: DuckLakePlanningBudget,
     ): List<ConnectorScanRange> {
-        val dlHandle = handle.asDuckLakeHandle<DuckLakeTableHandle>()
+        val dlHandle = request.tableHandle.asDuckLakeHandle<DuckLakeTableHandle>()
 
+        budget.checkActive()
+        budget.chargeWork(2L)
         val schema = catalog.getSchema(dlHandle.database, dlHandle.snapshotId)
             ?: throw IllegalStateException(
                 "Schema metadata missing for '${dlHandle.database}' at snapshot ${dlHandle.snapshotId}",
@@ -89,32 +96,76 @@ internal class DuckLakeScanPlanProvider(
                 "Table metadata missing for tableId=${dlHandle.tableId} at snapshot ${dlHandle.snapshotId}",
             )
 
+        budget.checkActive()
+        budget.chargeWork(1L)
         failOnInlinedDeletes(dlHandle)
 
         val tableDataPath = pathResolver.resolveTableDataPath(schema, table)
-        val dataFiles = catalog.getDataFiles(dlHandle.tableId, dlHandle.snapshotId)
-        failOnHistoricalDeleteFiles(dlHandle, dataFiles)
+        budget.chargeText(tableDataPath)
+
+        val dataFiles = DuckLakePlanningReader.drainDataFiles(
+            readSource,
+            dlHandle.tableId,
+            dlHandle.snapshotId,
+            budget,
+            request.scanContext,
+        )
+        failOnHistoricalDeleteFiles(dlHandle, dataFiles, budget)
         failOnUnfilterablePartialFile(dlHandle, dataFiles)
 
-        val partitions = resolvePartitionContext(dlHandle, dataFiles)
-
-        if (countPushdown && isCountServableFromMetadata(dlHandle, filter, dataFiles)) {
-            return planCountPushdown(dataFiles, tableDataPath, partitions)
+        val serveCount = request.isCountPushdown &&
+            isCountServableFromMetadata(dlHandle, request.filter, dataFiles, budget)
+        val scanFiles = if (serveCount) {
+            listOfNotNull(dataFiles.firstOrNull())
+        } else {
+            selectScanFiles(dlHandle, request, dataFiles, budget)
         }
+        val partitions = resolvePartitionContext(dlHandle, dataFiles, scanFiles, budget)
 
-        val prunedIds = dlHandle.prunedFileIds
-        val prunedFiles = if (prunedIds != null) dataFiles.filter { it.dataFileId in prunedIds } else dataFiles
-        val scanFiles = trimFilesToLimit(prunedFiles, dlHandle, filter, dataFiles, limit)
+        if (serveCount) {
+            val ranges = planCountPushdown(dataFiles, tableDataPath, partitions, budget)
+            budget.checkActive()
+            request.scanContext?.splitsGenerated(ranges.size.toLong())
+            return ranges
+        }
 
         val ranges = ArrayList<ConnectorScanRange>(scanFiles.size)
         for (file in scanFiles) {
-            ranges.add(buildRange(file, tableDataPath, partitions, PUSH_DOWN_COUNT_NONE))
+            budget.checkActive()
+            ranges.add(buildRange(file, tableDataPath, partitions, PUSH_DOWN_COUNT_NONE, budget))
         }
         // Inlined rows live in no catalog data file, so a file-id prune can't exclude them; the BE
         // re-applies the pushed filter to the synthesized range. Dropping them under a prune made
         // `WHERE ...` return empty for inlined tables.
-        ranges.addAll(inlinedData.plan(dlHandle))
+        ranges.addAll(planInlinedRanges(dlHandle, budget))
+        budget.checkActive()
+        request.scanContext?.splitsGenerated(ranges.size.toLong())
         return ranges
+    }
+
+    private fun selectScanFiles(
+        dlHandle: DuckLakeTableHandle,
+        request: ConnectorScanRequest,
+        dataFiles: List<DucklakeDataFile>,
+        budget: DuckLakePlanningBudget,
+    ): List<DucklakeDataFile> {
+        val prunedIds = dlHandle.prunedFileIds
+        val prunedFiles = if (prunedIds != null) dataFiles.filter { it.dataFileId in prunedIds } else dataFiles
+        return trimFilesToLimit(prunedFiles, dlHandle, request, dataFiles, budget)
+    }
+
+    private fun planInlinedRanges(
+        dlHandle: DuckLakeTableHandle,
+        budget: DuckLakePlanningBudget,
+    ): List<ConnectorScanRange> {
+        budget.checkActive()
+        budget.chargeWork(1L)
+        val inlinedRanges = inlinedData.plan(dlHandle)
+        for (range in inlinedRanges) {
+            budget.chargeWork(1L)
+            range.path.ifPresent { budget.chargeText(it) }
+        }
+        return inlinedRanges
     }
 
     /**
@@ -137,8 +188,14 @@ internal class DuckLakeScanPlanProvider(
      * of them, so a read pinned before some of those deletions would under-return. A null
      * `partial_max` is not proof the file holds a single snapshot.
      */
-    private fun failOnHistoricalDeleteFiles(handle: DuckLakeTableHandle, files: List<DucklakeDataFile>) {
+    private fun failOnHistoricalDeleteFiles(
+        handle: DuckLakeTableHandle,
+        files: List<DucklakeDataFile>,
+        budget: DuckLakePlanningBudget,
+    ) {
         if (files.none { it.deleteFilePath != null }) return
+        budget.checkActive()
+        budget.chargeWork(1L)
         if (handle.snapshotId == catalog.currentSnapshotId) return
         throw DorisConnectorException(
             "Historical reads with delete files require per-position snapshot filtering; " +
@@ -177,17 +234,15 @@ internal class DuckLakeScanPlanProvider(
      *  - the table has inlined deletes or live inlined rows at the snapshot: those are in the catalog
      *    DB, not in any file.
      *
-     * In-memory checks run first; the two catalog round-trips only fire for a clean scan.
+     * In-memory checks run first; the catalog round-trips only fire for a clean scan.
      */
     private fun isCountServableFromMetadata(
         dlHandle: DuckLakeTableHandle,
         filter: Optional<ConnectorExpression>,
         dataFiles: List<DucklakeDataFile>,
+        budget: DuckLakePlanningBudget,
     ): Boolean {
         if (filter.isPresent || dlHandle.pushedFilter != null || dlHandle.prunedFileIds != null) {
-            return false
-        }
-        if (dlHandle.snapshotId != catalog.currentSnapshotId) {
             return false
         }
         if (dataFiles.any { it.deleteFilePath != null }) {
@@ -196,11 +251,19 @@ internal class DuckLakeScanPlanProvider(
         if (dataFiles.any { (it.partialMax ?: Long.MIN_VALUE) > dlHandle.snapshotId }) {
             return false
         }
+        budget.checkActive()
+        budget.chargeWork(1L)
+        if (dlHandle.snapshotId != catalog.currentSnapshotId) {
+            return false
+        }
+        budget.checkActive()
+        budget.chargeWork(2L)
         if (catalog.hasInlinedDeletes(dlHandle.tableId, dlHandle.snapshotId)) {
             return false
         }
-        return catalog.getInlinedDataInfos(dlHandle.tableId, dlHandle.snapshotId)
-            .none { it.hasLiveRows }
+        val infos = catalog.getInlinedDataInfos(dlHandle.tableId, dlHandle.snapshotId)
+        budget.chargeWork(infos.size.toLong())
+        return infos.none { it.hasLiveRows }
     }
 
     /**
@@ -212,30 +275,32 @@ internal class DuckLakeScanPlanProvider(
         dataFiles: List<DucklakeDataFile>,
         tableDataPath: String,
         partitions: PartitionContext,
+        budget: DuckLakePlanningBudget,
     ): List<ConnectorScanRange> {
         val first = dataFiles.firstOrNull() ?: return listOf()
         val totalRecords = dataFiles.sumOf { it.recordCount }
-        return listOf(buildRange(first, tableDataPath, partitions, totalRecords))
+        return listOf(buildRange(first, tableDataPath, partitions, totalRecords, budget))
     }
 
     /**
-     * The minimal prefix of [scanFiles] whose cumulative `record_count` reaches [limit]. Safe only when
-     * `record_count` is an exact count of the rows the BE will read from each file, which is exactly
-     * what [isCountServableFromMetadata] certifies (under that gate `scanFiles == dataFiles`). The BE
-     * still applies the real LIMIT; this only spares it ranges it would never reach. `limit <= 0` is
-     * the no-limit sentinel.
+     * The minimal prefix of [scanFiles] whose cumulative `record_count` reaches [request.limit]. Safe
+     * only when `record_count` is an exact count of the rows the BE will read from each file, which is
+     * exactly what [isCountServableFromMetadata] certifies (under that gate `scanFiles == dataFiles`).
+     * The BE still applies the real LIMIT; this only spares it ranges it would never reach.
+     * `limit <= 0` is the no-limit sentinel.
      */
     private fun trimFilesToLimit(
         scanFiles: List<DucklakeDataFile>,
         dlHandle: DuckLakeTableHandle,
-        filter: Optional<ConnectorExpression>,
+        request: ConnectorScanRequest,
         dataFiles: List<DucklakeDataFile>,
-        limit: Long,
+        budget: DuckLakePlanningBudget,
     ): List<DucklakeDataFile> {
+        val limit = request.limit
         if (limit <= 0 || scanFiles.isEmpty()) {
             return scanFiles
         }
-        if (!isCountServableFromMetadata(dlHandle, filter, dataFiles)) {
+        if (!isCountServableFromMetadata(dlHandle, request.filter, dataFiles, budget)) {
             return scanFiles
         }
         var cumulative = 0L
@@ -260,19 +325,31 @@ internal class DuckLakeScanPlanProvider(
         tableDataPath: String,
         partitions: PartitionContext,
         pushDownRowCount: Long,
+        budget: DuckLakePlanningBudget,
     ): DuckLakeScanRange {
+        budget.chargeWork(1L)
         val absolutePath = pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
+        budget.chargeText(absolutePath)
         val hiveColumns = hivePartitionValues(file, partitions, absolutePath)
         val fePartitionValues = LinkedHashMap<String, String>()
         fePartitionValues.putAll(identityPartitionValues(file, partitions))
         fePartitionValues.putAll(hiveColumns)
+        for ((key, value) in fePartitionValues) {
+            budget.chargeText(key)
+            budget.chargeText(value)
+        }
+        val positionDeletes = resolvePositionDeletes(file, tableDataPath)
+        for (delete in positionDeletes) {
+            budget.chargeWork(1L)
+            budget.chargeText(delete.path)
+        }
         return DuckLakeScanRange.Builder()
             .path(absolutePath)
             .start(0L)
             .length(file.fileSizeBytes)
             .fileSize(file.fileSizeBytes)
             .fileFormat(normalizeFileFormat(file.fileFormat))
-            .positionDeletes(resolvePositionDeletes(file, tableDataPath))
+            .positionDeletes(positionDeletes)
             .partitionBearing(partitions.partitionBearing)
             .partitionValues(fePartitionValues)
             .columnsFromPath(hiveColumns)
@@ -321,18 +398,29 @@ internal class DuckLakeScanPlanProvider(
      * Partition inputs resolved once per plan. The active spec is the last of the table's specs. Only
      * identity fields are surfaced as partition values (derived values like `year(ts)` must not be
      * presented as raw column values), so bucket/temporal-only specs skip the extra round-trips.
+     * File partition values are fetched via bounded by-ID pages scoped strictly to [targetFiles].
      */
     private fun resolvePartitionContext(
         dlHandle: DuckLakeTableHandle,
         dataFiles: List<DucklakeDataFile>,
+        targetFiles: List<DucklakeDataFile>,
+        budget: DuckLakePlanningBudget,
     ): PartitionContext {
-        val specs = catalog.getPartitionSpecs(dlHandle.tableId, dlHandle.snapshotId)
+        if (targetFiles.isEmpty()) {
+            return PartitionContext.UNPARTITIONED
+        }
+        val specs = DuckLakePlanningReader.readPartitionSpecs(
+            readSource,
+            dlHandle.tableId,
+            dlHandle.snapshotId,
+            budget,
+        )
         val activeSpec = specs.lastOrNull()
 
         // `is_partition` name-map entries are the only per-file signal that a file is hive-layout
         // (partition columns in the path) rather than native (partition columns in the body).
-        val mappingIds = dataFiles.mapNotNull { it.mappingId }.toSet()
-        val partitionNameMaps = if (mappingIds.isEmpty()) emptyMap() else catalog.getPartitionNameMaps(mappingIds)
+        val mappingIds = dataFiles.mapNotNull { it.mappingId }.distinct()
+        val partitionNameMaps = DuckLakePlanningReader.readPartitionNameMaps(catalog, mappingIds, budget)
         val hasHiveLayout = partitionNameMaps.values.any { it.isNotEmpty() }
         val hasIdentityField =
             activeSpec?.fields?.any { it.transform == DucklakePartitionTransform.IDENTITY } == true
@@ -344,14 +432,24 @@ internal class DuckLakeScanPlanProvider(
         // Lowercased to match Doris's identifier convention.
         val columnNamesById =
             if (hasIdentityField || hasHiveLayout) {
-                catalog.getTableColumns(dlHandle.tableId, dlHandle.snapshotId)
+                DuckLakePlanningReader.readTableColumns(catalog, dlHandle.tableId, dlHandle.snapshotId, budget)
                     .associate { it.columnId to it.columnName.lowercase(Locale.ROOT) }
             } else {
                 mapOf()
             }
         val valuesByFileId =
             if (hasIdentityField) {
-                catalog.getFilePartitionValues(dlHandle.tableId, dlHandle.snapshotId)
+                val activePartitionId = requireNotNull(activeSpec).partitionId
+                val identityFileIds = targetFiles
+                    .filter { it.partitionId == null || it.partitionId == activePartitionId }
+                    .map { it.dataFileId }
+                DuckLakePlanningReader.drainFilePartitionValuesByFileIds(
+                    readSource,
+                    dlHandle.tableId,
+                    dlHandle.snapshotId,
+                    identityFileIds,
+                    budget,
+                )
             } else {
                 mapOf()
             }
@@ -428,7 +526,11 @@ internal class DuckLakeScanPlanProvider(
         handle: ConnectorTableHandle,
         columns: List<ConnectorColumnHandle>,
         filter: Optional<ConnectorExpression>,
-    ): Map<String, String> = catalog.readSession(Supplier {
+    ): Map<String, String> = DuckLakePlanningReader.runControlled(
+        readSource = readSource,
+        limits = planningLimits,
+        nanoClock = nanoClock,
+    ) { budget ->
         val out: MutableMap<String, String> = linkedMapOf()
         // Without this PluginDrivenScanNode defaults to FORMAT_JNI and the iceberg reader bails.
         out[PROP_FILE_FORMAT_TYPE] = PARQUET_FORMAT
@@ -439,22 +541,32 @@ internal class DuckLakeScanPlanProvider(
         }
 
         val dlHandle = handle.asDuckLakeHandle<DuckLakeTableHandle>()
-        val dataFiles = catalog.getDataFiles(dlHandle.tableId, dlHandle.snapshotId)
-        val mappingIds = dataFiles.mapNotNull { it.mappingId }.toSet()
+        val dataFiles = DuckLakePlanningReader.drainDataFiles(
+            readSource,
+            dlHandle.tableId,
+            dlHandle.snapshotId,
+            budget,
+        )
+        val mappingIds = dataFiles.mapNotNull { it.mappingId }.distinct().toSet()
         val hivePartitionColumnIds =
-            if (mappingIds.isEmpty()) {
-                emptySet()
-            } else {
-                catalog.getPartitionNameMaps(mappingIds).values.flatMapTo(HashSet()) { it.keys }
+            DuckLakePlanningReader.readPartitionNameMaps(catalog, mappingIds, budget)
+                .values
+                .flatMapTo(HashSet()) { it.keys }
+
+        schemaDictionaryProp(dlHandle, columns, mappingIds, hivePartitionColumnIds, budget)
+            ?.let { encoded ->
+                budget.chargeText(encoded)
+                out[PROP_SCHEMA_DICTIONARY] = encoded
             }
 
-        schemaDictionaryProp(dlHandle, columns, mappingIds, hivePartitionColumnIds)
-            ?.let { out[PROP_SCHEMA_DICTIONARY] = it }
-
-        pathPartitionKeysProp(dlHandle, dataFiles, hivePartitionColumnIds)
-            ?.let { out[PROP_PATH_PARTITION_KEYS] = it }
+        pathPartitionKeysProp(dlHandle, dataFiles, hivePartitionColumnIds, budget)
+            ?.let { keys ->
+                budget.chargeText(keys)
+                out[PROP_PATH_PARTITION_KEYS] = keys
+            }
+        budget.checkActive()
         out
-    })
+    }
 
     /**
      * Hive-layout partition columns are excluded from the dictionary: they are body-absent and
@@ -466,13 +578,16 @@ internal class DuckLakeScanPlanProvider(
         columns: List<ConnectorColumnHandle>,
         mappingIds: Set<Long>,
         hivePartitionColumnIds: Set<Long>,
+        budget: DuckLakePlanningBudget,
     ): String? {
         val dlColumns = columns.mapNotNull { it as? DuckLakeColumnHandle }
         if (dlColumns.isEmpty()) {
             return null
         }
         val bodyColumns = dlColumns.filter { it.columnId !in hivePartitionColumnIds }
-        val nameMaps = if (mappingIds.isEmpty()) emptyList() else catalog.getNameMaps(mappingIds).values
+        val nameMaps = DuckLakePlanningReader.readNameMaps(catalog, mappingIds, budget).values
+        budget.checkActive()
+        budget.chargeWork(1L + bodyColumns.size.toLong())
         return encodeReadSchemaDictionary(catalog, handle, bodyColumns, nameMaps, mappingIds.isNotEmpty())
     }
 
@@ -488,6 +603,7 @@ internal class DuckLakeScanPlanProvider(
         dlHandle: DuckLakeTableHandle,
         dataFiles: List<DucklakeDataFile>,
         hivePartitionColumnIds: Set<Long>,
+        budget: DuckLakePlanningBudget,
     ): String? {
         if (hivePartitionColumnIds.isEmpty()) {
             return null
@@ -501,7 +617,7 @@ internal class DuckLakeScanPlanProvider(
                     "(e.g. INSERT ... SELECT into a fresh table) so all files share one layout.",
             )
         }
-        val names = catalog.getTableColumns(dlHandle.tableId, dlHandle.snapshotId)
+        val names = DuckLakePlanningReader.readTableColumns(catalog, dlHandle.tableId, dlHandle.snapshotId, budget)
             .filter { it.columnId in hivePartitionColumnIds }
             .map { it.columnName.lowercase(Locale.ROOT) }
         return if (names.isEmpty()) null else names.joinToString(",")

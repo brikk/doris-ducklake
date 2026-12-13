@@ -25,11 +25,17 @@ class DuckLakeConnector internal constructor(
     private val context: ConnectorContext,
 ) : Connector {
     private val properties = properties.toMap()
+    private val planningLimits: DuckLakePlanningLimits by lazy { DuckLakePlanningLimits.from(this.properties) }
     private val catalogHolder = lazy { buildCatalog() }
     private val catalog: JdbcDucklakeCatalog by catalogHolder
 
     private val scanPlanProvider: DuckLakeScanPlanProvider by lazy {
-        DuckLakeScanPlanProvider(catalog, DuckLakePathResolver(catalog, warehouse()), properties)
+        DuckLakeScanPlanProvider(
+            catalog,
+            DuckLakePathResolver(catalog, warehouse()),
+            properties,
+            JdbcPlanningReadSource(catalog),
+        )
     }
     private val writePlanProvider: DuckLakeWritePlanProvider by lazy {
         DuckLakeWritePlanProvider(catalog, DuckLakePathResolver(catalog, warehouse()), properties)
@@ -40,6 +46,8 @@ class DuckLakeConnector internal constructor(
         DuckLakeConnectorMetadata(
             catalog,
             properties[DuckLakeConnectorProperties.ENABLE_MAPPING_TIMESTAMP_TZ].toBoolean(),
+            planningLimits,
+            JdbcPlanningReadSource(catalog),
         )
 
     override fun getScanPlanProvider(): ConnectorScanPlanProvider = scanPlanProvider
@@ -112,7 +120,10 @@ class DuckLakeConnector internal constructor(
 
     /** Surfaces admission failures before ExternalCatalog's database listing turns them into "missing database". */
     override fun preCreateValidation(context: ConnectorValidationContext?) {
-        runCatching { catalog }.onFailure { failure ->
+        runCatching {
+            planningLimits
+            catalog
+        }.onFailure { failure ->
             runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)
         }.getOrThrow()
     }

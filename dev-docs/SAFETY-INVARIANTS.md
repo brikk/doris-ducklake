@@ -20,6 +20,22 @@ proof; the related finding ID points at [FINDINGS.md](FINDINGS.md).
 - Nested columns need the complete parent-aware field-id tree in the schema dictionary.
   A scalar-only dictionary makes the BE fill populated nested roots with NULL, and a
   container field without its full subtree can crash the native reader (F12).
+- Scan planning runs inside a controlled read session (`DucklakeReadSessionControl`) with
+  hard-capped bounds (`planning.page-size` ≤ 1024, `planning.max-pages` ≤ 256,
+  `planning.max-data-files` ≤ 4096, `planning.max-partition-values` ≤ 16384,
+  `planning.max-path-bytes` ≤ 4 MiB, `planning.max-work-units` ≤ 100,000,
+  `planning.timeout` ≤ 30s). Production JDBC planning drains active data files via
+  `JdbcDucklakeCatalog.getDataFilesPage` and target-file partition values via
+  `getFilePartitionValuesByFileIdsPage` with strict monotonic cursor validation and
+  terminal empty pages, with no silent fallback to unbounded table-wide reads.
+  Exceeding any bound fails closed before returning ranges.
+- `planScan` links API30 `ConnectorScanContext.whenCancelled` to
+  `DucklakeReadSessionControl.cancel()` and checks cancellation, thread interruption, and
+  the monotonic millisecond deadline before and during paging and before returning ranges.
+- Emitted scan ranges are point-in-time file references resolved in a read-only
+  `REPEATABLE READ` catalog transaction that closes before execution — not physical file
+  leases. Operators must keep snapshot and object retention grace periods longer than
+  active query lifetimes.
 
 ## Refusals
 

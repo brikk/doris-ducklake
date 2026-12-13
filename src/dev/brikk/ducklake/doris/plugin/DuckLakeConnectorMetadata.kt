@@ -37,6 +37,9 @@ import java.util.Optional
 internal class DuckLakeConnectorMetadata(
     private val catalog: DucklakeCatalog,
     private val enableTimestampTz: Boolean = false,
+    private val planningLimits: DuckLakePlanningLimits = DuckLakePlanningLimits.DEFAULT,
+    private val readSource: DuckLakePlanningReadSource = defaultPlanningReadSource(catalog),
+    private val nanoClock: () -> Long = System::nanoTime,
 ) : ConnectorMetadata {
 
     override fun listDatabaseNames(session: ConnectorSession?): List<String> =
@@ -148,20 +151,24 @@ internal class DuckLakeConnectorMetadata(
         }
         val filter = constraint.expression ?: return Optional.empty()
 
-        val columns = catalog.getTableColumns(dlHandle.tableId, dlHandle.snapshotId)
+        val prunedFileIds = DuckLakePlanningReader.runControlled(
+            readSource = readSource,
+            limits = planningLimits,
+            nanoClock = nanoClock,
+        ) { budget ->
+            val columns = DuckLakePlanningReader.readTableColumns(catalog, dlHandle.tableId, dlHandle.snapshotId, budget)
 
-        // Two prunings, intersected: column-stats ranges (non-partition columns plus identity/temporal
-        // partitions, whose source column carries stats) and bucket matching, which stats cannot do
-        // because each bucket file holds a scattered value range.
-        //
-        // TIMESTAMP_NS is exposed as microsecond DATETIMEV2, so a microsecond equality point is not a
-        // nanosecond point in the file's domain; keep those files and let the BE filter.
-        val statsColumns = columns.filterNot { it.columnType.equals("timestamp_ns", ignoreCase = true) }
-        val statsKept = statsPrune(dlHandle, filter, statsColumns.associate { it.columnName to it.columnId })
-        val bucketKept = bucketPrune(dlHandle, filter, columns)
-
-        val prunedFileIds = intersectNullable(statsKept, bucketKept)
-            ?: return Optional.empty() // nothing pushable (functions / LIKE / OR only)
+            // Two prunings, intersected: column-stats ranges (non-partition columns plus identity/temporal
+            // partitions, whose source column carries stats) and bucket matching, which stats cannot do
+            // because each bucket file holds a scattered value range.
+            //
+            // TIMESTAMP_NS is exposed as microsecond DATETIMEV2, so a microsecond equality point is not a
+            // nanosecond point in the file's domain; keep those files and let the BE filter.
+            val statsColumns = columns.filterNot { it.columnType.equals("timestamp_ns", ignoreCase = true) }
+            val statsKept = statsPrune(dlHandle, filter, statsColumns.associate { it.columnName to it.columnId }, budget)
+            val bucketKept = bucketPrune(dlHandle, filter, columns, budget)
+            intersectNullable(statsKept, bucketKept)
+        } ?: return Optional.empty() // nothing pushable (functions / LIKE / OR only)
 
         val newHandle = dlHandle.copy(pushedFilter = filter, prunedFileIds = prunedFileIds)
         // The BE re-evaluates the full predicate, so the whole expression is reported as unenforced.
@@ -173,6 +180,7 @@ internal class DuckLakeConnectorMetadata(
         handle: DuckLakeTableHandle,
         filter: ConnectorExpression,
         columnIdByName: Map<String, Long>,
+        budget: DuckLakePlanningBudget,
     ): Set<Long>? {
         val rangePredicates = DuckLakePredicateConverter.toColumnRangePredicates(filter, columnIdByName)
         if (rangePredicates.isEmpty()) {
@@ -180,7 +188,10 @@ internal class DuckLakeConnectorMetadata(
         }
         var kept: Set<Long>? = null
         for (pred in rangePredicates) {
+            budget.checkActive()
+            budget.chargeWork(1L)
             val ids = catalog.findDataFileIdsInRange(handle.tableId, handle.snapshotId, pred).toHashSet()
+            budget.chargeWork(ids.size.toLong())
             kept = kept?.intersect(ids) ?: ids
         }
         return kept
@@ -194,8 +205,10 @@ internal class DuckLakeConnectorMetadata(
         handle: DuckLakeTableHandle,
         filter: ConnectorExpression,
         columns: List<DucklakeColumn>,
+        budget: DuckLakePlanningBudget,
     ): Set<Long>? {
-        val spec = catalog.getPartitionSpecs(handle.tableId, handle.snapshotId).singleOrNull()
+        val spec = DuckLakePlanningReader.readPartitionSpecs(readSource, handle.tableId, handle.snapshotId, budget)
+            .singleOrNull()
             ?: return null
         val bucketFields = spec.fields.filter { it.transform == DucklakePartitionTransform.BUCKET }
         if (bucketFields.isEmpty()) {
@@ -209,9 +222,19 @@ internal class DuckLakeConnectorMetadata(
         if (targetBuckets.isEmpty()) {
             return null
         }
-        val valuesByFileId = catalog.getFilePartitionValues(handle.tableId, handle.snapshotId)
+        val dataFiles = DuckLakePlanningReader.drainDataFiles(readSource, handle.tableId, handle.snapshotId, budget)
+        val activeFileIds = dataFiles
+            .filter { it.partitionId == spec.partitionId }
+            .map { it.dataFileId }
+        val valuesByFileId = DuckLakePlanningReader.drainFilePartitionValuesByFileIds(
+            readSource,
+            handle.tableId,
+            handle.snapshotId,
+            activeFileIds,
+            budget,
+        )
         // Key indexes belong to a spec, so files written under another spec are kept unconditionally.
-        return catalog.getDataFiles(handle.tableId, handle.snapshotId)
+        return dataFiles
             .filter { file ->
                 file.partitionId != spec.partitionId ||
                     fileMatchesBuckets(valuesByFileId[file.dataFileId].orEmpty(), targetBuckets)
@@ -282,17 +305,27 @@ internal class DuckLakeConnectorMetadata(
      * live at that snapshot. Neither subtracts position deletes or counts inlined rows; the planner
      * applies filter selectivity on top.
      */
-    private fun statsAtSnapshot(tableId: Long, snapshotId: Long): Optional<ConnectorTableStatistics> {
-        if (snapshotId == catalog.currentSnapshotId) {
-            val stats = catalog.getTableStats(tableId) ?: return Optional.empty()
-            return Optional.of(ConnectorTableStatistics(stats.recordCount, stats.fileSizeBytes))
+    private fun statsAtSnapshot(tableId: Long, snapshotId: Long): Optional<ConnectorTableStatistics> =
+        DuckLakePlanningReader.runControlled(
+            readSource = readSource,
+            limits = planningLimits,
+            nanoClock = nanoClock,
+        ) { budget ->
+            budget.chargeWork(1L)
+            if (snapshotId == catalog.currentSnapshotId) {
+                budget.chargeWork(1L)
+                val stats = catalog.getTableStats(tableId) ?: return@runControlled Optional.empty()
+                return@runControlled Optional.of(ConnectorTableStatistics(stats.recordCount, stats.fileSizeBytes))
+            }
+            val files = DuckLakePlanningReader.drainDataFiles(readSource, tableId, snapshotId, budget)
+            if (files.isEmpty()) {
+                Optional.empty()
+            } else {
+                Optional.of(
+                    ConnectorTableStatistics(files.sumOf { it.recordCount }, files.sumOf { it.fileSizeBytes }),
+                )
+            }
         }
-        val files = catalog.getDataFiles(tableId, snapshotId)
-        if (files.isEmpty()) return Optional.empty()
-        return Optional.of(
-            ConnectorTableStatistics(files.sumOf { it.recordCount }, files.sumOf { it.fileSizeBytes }),
-        )
-    }
 
     // ---- MVCC snapshot pinning and time travel ----
 

@@ -23,6 +23,15 @@ internal object DuckLakeConnectorProperties {
     /** Floor for `expire_snapshots`' retention mode, so a careless threshold can't drop recent snapshots. Default 7d. */
     const val MAINTENANCE_MIN_RETENTION = "maintenance.min-retention"
 
+    /** Optional scan-planning bounds; values may lower the built-in ceilings but never raise them. */
+    const val PLANNING_PAGE_SIZE = "planning.page-size"
+    const val PLANNING_MAX_PAGES = "planning.max-pages"
+    const val PLANNING_MAX_DATA_FILES = "planning.max-data-files"
+    const val PLANNING_MAX_PARTITION_VALUES = "planning.max-partition-values"
+    const val PLANNING_MAX_PATH_BYTES = "planning.max-path-bytes"
+    const val PLANNING_MAX_WORK_UNITS = "planning.max-work-units"
+    const val PLANNING_TIMEOUT = "planning.timeout"
+
     /** `metadata.password` is optional (trust auth); the pool and mapping knobs have defaults. */
     val REQUIRED_KEYS: List<String> = listOf(
         METADATA_URL,

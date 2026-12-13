@@ -18,6 +18,7 @@ class DuckLakeConnectorProvider : ConnectorProvider {
                 )
             }
         }
+        DuckLakePlanningLimits.from(properties)
     }
 
     override fun create(properties: Map<String, String>, context: ConnectorContext): Connector =
