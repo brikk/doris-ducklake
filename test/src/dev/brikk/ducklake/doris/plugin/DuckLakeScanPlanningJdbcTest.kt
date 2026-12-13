@@ -1,5 +1,6 @@
 package dev.brikk.ducklake.doris.plugin
 
+import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TestingDucklakePostgreSqlCatalogServer
 import dev.brikk.ducklake.doris.plugin.cache.FakeConnectorContext
 import org.apache.doris.connector.spi.DorisConnectorException
@@ -16,8 +17,10 @@ import java.sql.SQLTimeoutException
 import java.sql.SQLTransientConnectionException
 import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.function.Supplier
 
 /**
  * Real PostgreSQL / [dev.brikk.ducklake.catalog.JdbcDucklakeCatalog] verification of multi-page
@@ -207,52 +210,59 @@ internal class DuckLakeScanPlanningJdbcTest {
 
     @Test
     fun poolAcquisitionTimeoutTracksPlanningTimeoutUnderContention() {
-        val props = properties(mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "1s"))
-        DuckLakeConnectorProvider().create(props, FakeConnectorContext("dl", 1L)).use { connector ->
-            val handle = connector.getMetadata(null).getTableHandle(null, "sales", "by_region")
+        val props = properties(mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "500ms"))
+        val connectorConfig = DuckLakeConnector(props, FakeConnectorContext("dl", 1L)).catalogConfiguration()
+        assertThat(connectorConfig.catalogConnectionTimeout.toMillis()).isEqualTo(500L)
+
+        JdbcDucklakeCatalog(connectorConfig).use { catalog ->
+            val handle = DuckLakeConnectorMetadata(catalog)
+                .getTableHandle(null, "sales", "by_region")
                 .orFail("expected sales.by_region handle")
-            val plan = connector.getScanPlanProvider()
+            val plan = DuckLakeScanPlanProvider(
+                catalog,
+                DuckLakePathResolver(catalog, isolated.dataDir().toAbsolutePath().toString()),
+                props,
+                JdbcPlanningReadSource(catalog),
+            )
+            val acquired = CountDownLatch(1)
+            val releaseHolder = CountDownLatch(1)
             val executor = Executors.newSingleThreadExecutor()
             try {
-                DriverManager.getConnection(isolated.jdbcUrl(), isolated.user(), isolated.password()).use { blocker ->
-                    blocker.autoCommit = false
-                    blocker.createStatement().use { stmt ->
-                        stmt.execute("LOCK TABLE ducklake_data_file IN ACCESS EXCLUSIVE MODE")
-                    }
-                    try {
-                        // Thread 1 occupies the single pool connection (blocked on the lock for up to 1s).
-                        val holder = executor.submit(Callable {
-                            runCatching {
-                                plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())
-                            }
-                        })
-                        waitForBlockedDataFileQuery()
+                // Hold the sole pool connection deterministically in an independent readSession
+                // with no statement timeout so planScan must strictly hit pool acquisition timeout.
+                val holder = executor.submit(Callable {
+                    catalog.readSession(Supplier {
+                        acquired.countDown()
+                        check(releaseHolder.await(10, TimeUnit.SECONDS)) { "Timed out waiting for test release" }
+                        catalog.currentSnapshotId
+                    })
+                })
+                assertThat(acquired.await(5, TimeUnit.SECONDS)).isTrue()
 
-                        // Thread 2 attempts to acquire a connection from the saturated 1-connection pool.
-                        // Without bounding connection-timeout to planning.timeout, this would wait 30s.
-                        val startNanos = System.nanoTime()
-                        assertThatThrownBy {
-                            plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())
-                        }
-                            .isInstanceOf(DorisConnectorException::class.java)
-                            .hasMessageContaining("exceeded timeout")
-                            .satisfies({ thrown ->
-                                assertThat(
-                                    hasSqlTransientConnection(thrown) ||
-                                        hasSqlState57014(thrown) ||
-                                        hasSqlTimeout(thrown),
-                                ).describedAs("expected bounded timeout cause: %s", thrown).isTrue()
-                            })
-                        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
-                        assertThat(elapsedMillis).isLessThan(5_000L)
-                        holder.get(5, TimeUnit.SECONDS)
-                    } finally {
-                        blocker.rollback()
-                    }
+                val startNanos = System.nanoTime()
+                assertThatThrownBy {
+                    plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())
                 }
+                    .isInstanceOf(DorisConnectorException::class.java)
+                    .hasMessageContaining("exceeded timeout")
+                    .satisfies({ thrown ->
+                        assertThat(hasSqlTransientConnection(thrown))
+                            .describedAs("expected SQLTransientConnectionException in cause chain: %s", thrown)
+                            .isTrue()
+                    })
+                val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+                assertThat(elapsedMillis).isLessThan(3_000L)
+                // Holder must still be holding the connection when planScan timed out on pool acquisition.
+                assertThat(holder.isDone).isFalse()
+
+                releaseHolder.countDown()
+                assertThat(holder.get(5, TimeUnit.SECONDS)).isGreaterThanOrEqualTo(0L)
                 assertThat(idleInTransactionCount()).isZero()
+
+                // Same 1-connection pool recovers immediately once the holder releases it.
                 assertThat(plan.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build())).hasSize(2)
             } finally {
+                releaseHolder.countDown()
                 executor.shutdownNow()
             }
         }

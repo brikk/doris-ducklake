@@ -55,6 +55,8 @@ internal data class DuckLakePlanningLimits(
         const val MAX_PARTITION_VALUES_CEILING: Int = 16_384
         const val MAX_PATH_BYTES_CEILING: Long = 4L * 1024L * 1024L
         const val MAX_WORK_UNITS_CEILING: Long = 100_000L
+        /** Matches HikariCP's 250ms minimum connectionTimeout so configured planning timeouts bound pool acquisition. */
+        const val MIN_CONFIGURED_TIMEOUT_MILLIS: Long = 250L
         const val MAX_TIMEOUT_MILLIS_CEILING: Long = 30_000L
         private const val MAX_JDBC_TIMEOUT_SECONDS: Int = 30
 
@@ -110,6 +112,7 @@ internal data class DuckLakePlanningLimits(
                 properties,
                 DuckLakeConnectorProperties.PLANNING_TIMEOUT,
                 MAX_TIMEOUT_MILLIS_CEILING,
+                MIN_CONFIGURED_TIMEOUT_MILLIS,
                 MAX_TIMEOUT_MILLIS_CEILING,
             ),
         )
@@ -146,6 +149,7 @@ internal data class DuckLakePlanningLimits(
             properties: Map<String, String>,
             name: String,
             defaultMillis: Long,
+            minMillis: Long,
             ceilingMillis: Long,
         ): Long {
             val raw = properties[name] ?: return defaultMillis
@@ -161,8 +165,8 @@ internal data class DuckLakePlanningLimits(
             } catch (overflow: ArithmeticException) {
                 throw IllegalArgumentException("DuckLake property '$name' exceeds the supported duration range", overflow)
             }
-            require(millis in 1L..ceilingMillis) {
-                "DuckLake property '$name' must be in 1ms..${ceilingMillis}ms"
+            require(millis in minMillis..ceilingMillis) {
+                "DuckLake property '$name' must be in ${minMillis}ms..${ceilingMillis}ms"
             }
             return millis
         }

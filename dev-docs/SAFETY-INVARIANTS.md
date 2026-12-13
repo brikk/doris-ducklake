@@ -24,7 +24,7 @@ proof; the related finding ID points at [FINDINGS.md](FINDINGS.md).
   hard-capped bounds (`planning.page-size` ≤ 1024, `planning.max-pages` ≤ 256,
   `planning.max-data-files` ≤ 4096, `planning.max-partition-values` ≤ 16384,
   `planning.max-path-bytes` ≤ 4 MiB, `planning.max-work-units` ≤ 100,000,
-  `planning.timeout` ≤ 30s). Production JDBC planning drains active data files via
+  `planning.timeout` in `250ms..30s`). Production JDBC planning drains active data files via
   `JdbcDucklakeCatalog.getDataFilesPage` and target-file partition values via
   `getFilePartitionValuesByFileIdsPage` with strict monotonic cursor validation and
   terminal empty pages, with no silent fallback to unbounded table-wide reads. `statsPrune`
@@ -32,8 +32,8 @@ proof; the related finding ID points at [FINDINGS.md](FINDINGS.md).
   file count per predicate before each `findDataFileIdsInRange` call; per-file identity,
   hive-path, and bucket expansions charge work before indexing or parsing. Exceeding any
   bound fails closed before returning ranges.
-- `catalog.connection-timeout` disallows HikariCP's unbounded `0` sentinel and is capped
-  to `max(250ms, planning.timeout)` (automatically tightened when unset alongside a shorter
+- `catalog.connection-timeout` disallows HikariCP's unbounded `0` sentinel and must lie in
+  `250ms..planning.timeout` (automatically tightened when unset alongside a shorter
   `planning.timeout`) so pool acquisition cannot defeat the planning deadline.
 - `planScan` registers an immediate non-blocking sticky signal on API30
   `ConnectorScanContext.whenCancelled` and dispatches JDBC `DucklakeReadSessionControl.cancel()`

@@ -67,7 +67,7 @@ internal class DuckLakeScanPlanningBoundsTest {
                 DuckLakeConnectorProperties.PLANNING_MAX_PARTITION_VALUES to "100",
                 DuckLakeConnectorProperties.PLANNING_MAX_PATH_BYTES to "8192",
                 DuckLakeConnectorProperties.PLANNING_MAX_WORK_UNITS to "500",
-                DuckLakeConnectorProperties.PLANNING_TIMEOUT to "50ms",
+                DuckLakeConnectorProperties.PLANNING_TIMEOUT to "250ms",
             ),
         )
         assertThat(tightened.pageSize).isEqualTo(16)
@@ -76,9 +76,11 @@ internal class DuckLakeScanPlanningBoundsTest {
         assertThat(tightened.maxPartitionValues).isEqualTo(100)
         assertThat(tightened.maxPathBytes).isEqualTo(8192L)
         assertThat(tightened.maxWorkUnits).isEqualTo(500L)
-        assertThat(tightened.timeoutMillis).isEqualTo(50L)
+        assertThat(tightened.timeoutMillis).isEqualTo(250L)
         // Sub-second timeouts still round up to 1s for JDBC while the millisecond deadline stays exact.
         assertThat(tightened.jdbcTimeoutSeconds()).isEqualTo(1)
+        // Unit-level internal limits still support sub-250ms deterministic deadline tests.
+        assertThat(DuckLakePlanningLimits(timeoutMillis = 50L).jdbcTimeoutSeconds()).isEqualTo(1)
     }
 
     @Test
@@ -97,6 +99,8 @@ internal class DuckLakeScanPlanningBoundsTest {
             DuckLakeConnectorProperties.PLANNING_MAX_WORK_UNITS to "0",
             DuckLakeConnectorProperties.PLANNING_MAX_WORK_UNITS to "100001",
             DuckLakeConnectorProperties.PLANNING_TIMEOUT to "0ms",
+            DuckLakeConnectorProperties.PLANNING_TIMEOUT to "100ms",
+            DuckLakeConnectorProperties.PLANNING_TIMEOUT to "249ms",
             DuckLakeConnectorProperties.PLANNING_TIMEOUT to "31s",
             DuckLakeConnectorProperties.PLANNING_TIMEOUT to "1.5s",
             DuckLakeConnectorProperties.PLANNING_TIMEOUT to "abc",
@@ -368,20 +372,20 @@ internal class DuckLakeScanPlanningBoundsTest {
         val handle = DuckLakeTableHandle("main", "t", 1L, 1L, 5L)
         val slowSource = object : FakePagedReadSource(files = listOf(dataFile(1L, "a.parquet"))) {
             override fun getDataFilesPage(tableId: Long, snapshotId: Long, after: DucklakeDataFileCursor?, limit: Int): List<DucklakeDataFilePageEntry> {
-                clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60L))
+                clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(260L))
                 return super.getDataFilesPage(tableId, snapshotId, after, limit)
             }
         }
         val provider = DuckLakeScanPlanProvider(
             catalog,
             DuckLakePathResolver(catalog, "/warehouse"),
-            mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "50ms"),
+            mapOf(DuckLakeConnectorProperties.PLANNING_TIMEOUT to "250ms"),
             slowSource,
             nanoClock = clock::get,
         )
         assertThatThrownBy { provider.planScan(null, ConnectorScanRequest.builder(handle, emptyList()).build()) }
             .isInstanceOf(DorisConnectorException::class.java)
-            .hasMessageContaining("exceeded timeout (50ms)")
+            .hasMessageContaining("exceeded timeout (250ms)")
     }
 
     @Test

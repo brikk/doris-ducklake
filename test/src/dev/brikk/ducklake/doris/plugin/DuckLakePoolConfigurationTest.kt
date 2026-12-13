@@ -60,8 +60,15 @@ internal class DuckLakePoolConfigurationTest {
         val tightened = connector(mapOf("planning.timeout" to "2s")).catalogConfiguration()
         assertThat(tightened.catalogConnectionTimeout).isEqualTo(Duration.ofSeconds(2))
 
-        val subHikariFloor = connector(mapOf("planning.timeout" to "50ms")).catalogConfiguration()
-        assertThat(subHikariFloor.catalogConnectionTimeout).isEqualTo(Duration.ofMillis(250))
+        val atHikariFloor = connector(mapOf("planning.timeout" to "250ms")).catalogConfiguration()
+        assertThat(atHikariFloor.catalogConnectionTimeout).isEqualTo(Duration.ofMillis(250))
+
+        for (belowFloor in listOf("100ms", "249ms")) {
+            assertThatThrownBy {
+                connector(mapOf("planning.timeout" to belowFloor)).preCreateValidation(null)
+            }.isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("planning.timeout")
+        }
 
         val explicitTighter = connector(
             mapOf("planning.timeout" to "2s", "catalog.connection-timeout" to "500ms"),
