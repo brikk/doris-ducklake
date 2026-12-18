@@ -13,7 +13,7 @@ from plugin_acceptance import Acceptance, write_json
 from plugin_preflight import file_hash, require
 
 
-CATALOG = "0.20.0"
+CATALOG = "0.22.0"
 FULL_CORPUS_MIN_MIRROR_PASSES = 100
 SELECTED_CORPUS_MIN_MIRROR_PASSES = 1
 
